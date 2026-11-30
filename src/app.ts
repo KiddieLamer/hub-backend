@@ -54,6 +54,17 @@ import tagsRouter from './routes/core/project/tags'
 // Core - Catalog
 import catalogCategoriesRouter from './routes/core/catalog/categories'
 import catalogItemsRouter from './routes/core/catalog/items'
+import catalogLocationsRouter from './routes/core/catalog/locations'
+import catalogGeocodeRouter from './routes/core/catalog/geocode'
+import catalogVouchersRouter from './routes/core/catalog/vouchers'
+import catalogAmenitiesRouter from './routes/core/catalog/amenities'
+import catalogRecipesRouter from './routes/core/catalog/recipes'
+import catalogAmenityGroupsRouter from './routes/core/catalog/amenity-groups'
+import stockCountsRouter from './routes/core/catalog/stock-counts'
+import ranpoRecommendationsRouter from './routes/fast/ranpo-recommendations'
+import catalogUploadsRouter from './routes/core/catalog/uploads'
+import { serveStatic } from '@hono/node-server/serve-static'
+import { UPLOAD_BASE } from './lib/uploads'
 import subscriptionsRouter from './routes/core/catalog/subscriptions'
 
 // Core - Procurement
@@ -136,6 +147,14 @@ app.route('/api/tasks', tasksRouter)
 app.route('/api/tags', tagsRouter)
 app.route('/api/catalog/categories', catalogCategoriesRouter)
 app.route('/api/catalog/items', catalogItemsRouter)
+app.route('/api/catalog/locations', catalogLocationsRouter)
+app.route('/api/catalog/geocode', catalogGeocodeRouter)
+app.route('/api/catalog/vouchers', catalogVouchersRouter)
+app.route('/api/catalog/uploads', catalogUploadsRouter)
+app.route('/api/catalog/amenities', catalogAmenitiesRouter)
+app.route('/api/catalog/amenity-groups', catalogAmenityGroupsRouter)
+app.route('/api/catalog/stock-counts', stockCountsRouter)
+app.route('/api/catalog/recipes', catalogRecipesRouter)
 app.route('/api/catalog/subscriptions', subscriptionsRouter)
 app.route('/api/suppliers', suppliersRouter)
 app.route('/api/pos', posRouter)
@@ -144,6 +163,7 @@ app.route('/api/stock-movements', stockMovementsRouter)
 // ============ FAST ============
 app.route('/api/hris/shifts', shiftsRouter)
 app.route('/api/notifications', notifications)
+app.route('/api/ranpo/recommendations', ranpoRecommendationsRouter)
 app.route('/api/approvals', approvalsRouter)
 
 // ============ COMPLIMENTARY ============
@@ -152,5 +172,8 @@ app.route('/api/procurement/purchase-requests', purchaseRequestsRouter)
 app.route('/api/procurement/vendors', vendorsRouter)
 app.route('/api/procurement/purchase-orders', purchaseOrdersRouter)
 app.route('/api/procurement/goods-receipts', goodsReceiptsRouter)
+
+// Gambar yang diunggah ke katalog (tanpa API key / object storage).
+app.get('/uploads/*', serveStatic({ root: UPLOAD_BASE }))
 
 export default app

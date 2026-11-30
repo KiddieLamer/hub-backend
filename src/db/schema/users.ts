@@ -7,6 +7,7 @@ export const users = pgTable('users', {
   fullName: varchar('full_name', { length: 255 }),
   phoneNumber: varchar('phone_number', { length: 20 }).unique(),
   avatarUrl: text('avatar_url'),
+  wallpaperUrl: text('wallpaper_url'),
 
   // 2. Keamanan & Auth
   passwordHash: text('password_hash').notNull(),

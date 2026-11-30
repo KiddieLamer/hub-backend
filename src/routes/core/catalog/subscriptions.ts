@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { eq, and, SQL, ilike, count } from 'drizzle-orm'
 import { db } from '../../../db'
-import { clientSubscriptions, clientQuotaBalances } from '../../../db/schema'
+import { clientSubscriptions, clientQuotaBalances, clients, catalogItems } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
@@ -102,6 +102,29 @@ subscriptionsRouter.post('/', validate(createSubscriptionSchema, 'json'), async 
   const tenant = c.get('tenant')
   const body = getValidated<typeof createSubscriptionSchema>(c, 'json')!
 
+  // Tenant scoping: semua referensi harus milik tenant yang sedang aktif.
+  const client = await db.query.clients.findFirst({
+    where: and(eq(clients.id, body.clientId), eq(clients.tenantId, tenant.tenantId)),
+    columns: { id: true },
+  })
+  if (!client) return c.json({ error: 'Client not found' }, 404)
+
+  const catalogItem = await db.query.catalogItems.findFirst({
+    where: and(eq(catalogItems.id, body.catalogItemId), eq(catalogItems.tenantId, tenant.tenantId)),
+    columns: { id: true },
+  })
+  if (!catalogItem) return c.json({ error: 'Catalog item not found' }, 404)
+
+  if (body.quotas && body.quotas.length > 0) {
+    for (const q of body.quotas) {
+      const serviceItem = await db.query.catalogItems.findFirst({
+        where: and(eq(catalogItems.id, q.serviceItemId), eq(catalogItems.tenantId, tenant.tenantId)),
+        columns: { id: true },
+      })
+      if (!serviceItem) return c.json({ error: 'Quota service item not found' }, 404)
+    }
+  }
+
   const [subscription] = await db.insert(clientSubscriptions).values({
     ...body,
     tenantId: tenant.tenantId,
@@ -128,6 +151,30 @@ subscriptionsRouter.patch('/:id', validate(createSubscriptionSchema.partial(), '
   const tenant = c.get('tenant')
   const { id } = c.req.param()
   const body = getValidated<typeof createSubscriptionSchema>(c, 'json')!
+
+  if (body.clientId) {
+    const client = await db.query.clients.findFirst({
+      where: and(eq(clients.id, body.clientId), eq(clients.tenantId, tenant.tenantId)),
+      columns: { id: true },
+    })
+    if (!client) return c.json({ error: 'Client not found' }, 404)
+  }
+  if (body.catalogItemId) {
+    const catalogItem = await db.query.catalogItems.findFirst({
+      where: and(eq(catalogItems.id, body.catalogItemId), eq(catalogItems.tenantId, tenant.tenantId)),
+      columns: { id: true },
+    })
+    if (!catalogItem) return c.json({ error: 'Catalog item not found' }, 404)
+  }
+  if (body.quotas && body.quotas.length > 0) {
+    for (const q of body.quotas) {
+      const serviceItem = await db.query.catalogItems.findFirst({
+        where: and(eq(catalogItems.id, q.serviceItemId), eq(catalogItems.tenantId, tenant.tenantId)),
+        columns: { id: true },
+      })
+      if (!serviceItem) return c.json({ error: 'Quota service item not found' }, 404)
+    }
+  }
 
   const [updated] = await db
     .update(clientSubscriptions)

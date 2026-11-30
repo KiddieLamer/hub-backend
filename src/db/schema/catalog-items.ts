@@ -1,4 +1,4 @@
-import { pgTable, uuid, varchar, text, boolean, decimal, integer, timestamp } from 'drizzle-orm/pg-core'
+import { pgTable, uuid, varchar, text, boolean, decimal, integer, timestamp, jsonb } from 'drizzle-orm/pg-core'
 import { tenants } from './tenants'
 import { catalogCategories } from './catalog-categories'
 
@@ -16,6 +16,9 @@ export const catalogItems = pgTable('catalog_items', {
   isTrackInventory: boolean('is_track_inventory').default(false).notNull(),
   stockQuantity: integer('stock_quantity').default(0).notNull(),
   status: varchar('status', { length: 20 }).default('active').notNull(),
+  imageUrl: text('image_url'),
+  /** Semua gambar item; elemen pertama = gambar utama (cover). */
+  imageUrls: jsonb('image_urls').$type<string[]>().default([]).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 })

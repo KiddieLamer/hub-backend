@@ -1,4 +1,7 @@
 import { Hono } from 'hono'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { eq, or, ilike, and, isNotNull, inArray, count } from 'drizzle-orm'
 import { db } from '../../db'
@@ -12,6 +15,7 @@ import { deprovisionUser, SoleOwnerError } from '../../lib/deprovision'
 import { notDeletedUser } from '../../lib/user-scope'
 import { isWithinRetention, purgeAfter } from '../../lib/retention'
 import { validate, getValidated } from '../../middleware/validate'
+import { UPLOAD_ROOT } from '../../lib/uploads'
 
 const usersRouter = new Hono<{ Variables: Variables }>()
 usersRouter.use('*', authMiddleware)
@@ -20,7 +24,8 @@ const updateProfileSchema = z.object({
   fullName: z.string().min(2).max(255).optional(),
   email: z.string().email().optional(),
   phoneNumber: z.string().max(20).optional(),
-  avatarUrl: z.string().url().optional(),
+  avatarUrl: z.union([z.string().url(), z.literal('')]).optional(),
+  wallpaperUrl: z.union([z.string().url(), z.literal('')]).optional(),
   jobTitle: z.string().max(100).optional(),
   department: z.string().max(100).optional(),
   employeeId: z.string().max(50).optional(),
@@ -186,6 +191,7 @@ usersRouter.get('/me', async (c) => {
       fullName: true,
       phoneNumber: true,
       avatarUrl: true,
+      wallpaperUrl: true,
       role: true,
       platformRole: true,
       status: true,
@@ -206,6 +212,60 @@ usersRouter.get('/me', async (c) => {
   }
 
   return c.json({ user })
+})
+
+/** Upload wallpaper desktop dari Settings → Appearance. */
+usersRouter.post('/me/wallpaper', async (c) => {
+  const authUser = c.get('user')
+  const body = await c.req.parseBody().catch(() => ({}))
+  const raw = (body as Record<string, unknown>).file
+  if (!(raw instanceof File)) return c.json({ error: 'File gambar wajib diunggah' }, 400)
+  if (raw.size > 10 * 1024 * 1024) return c.json({ error: 'Ukuran wallpaper maksimal 10 MB' }, 400)
+
+  const allowed: Record<string, string> = {
+    'image/jpeg': '.jpg',
+    'image/png': '.png',
+    'image/webp': '.webp',
+    'image/gif': '.gif',
+  }
+  const ext = allowed[raw.type]
+  if (!ext) return c.json({ error: 'Format gambar tidak didukung (JPG/PNG/WebP/GIF)' }, 400)
+
+  const dir = path.join(UPLOAD_ROOT, 'wallpapers', authUser.id)
+  await fs.mkdir(dir, { recursive: true })
+  const filename = `${randomUUID()}${ext}`
+  await fs.writeFile(path.join(dir, filename), Buffer.from(await raw.arrayBuffer()))
+
+  const wallpaperUrl = `/uploads/wallpapers/${authUser.id}/${filename}`
+  await db.update(users).set({ wallpaperUrl, updatedAt: new Date() }).where(eq(users.id, authUser.id))
+  return c.json({ wallpaperUrl }, 201)
+})
+
+/** Upload foto profil dari desktop. Disimpan di disk, DB menyimpan URL relatif. */
+usersRouter.post('/me/avatar', async (c) => {
+  const authUser = c.get('user')
+  const body = await c.req.parseBody().catch(() => ({}))
+  const raw = (body as Record<string, unknown>).file
+  if (!(raw instanceof File)) return c.json({ error: 'File gambar wajib diunggah' }, 400)
+  if (raw.size > 5 * 1024 * 1024) return c.json({ error: 'Ukuran gambar maksimal 5 MB' }, 400)
+
+  const allowed: Record<string, string> = {
+    'image/jpeg': '.jpg',
+    'image/png': '.png',
+    'image/webp': '.webp',
+    'image/gif': '.gif',
+  }
+  const ext = allowed[raw.type]
+  if (!ext) return c.json({ error: 'Format gambar tidak didukung (JPG/PNG/WebP/GIF)' }, 400)
+
+  const dir = path.join(UPLOAD_ROOT, 'profiles', authUser.id)
+  await fs.mkdir(dir, { recursive: true })
+  const filename = `${randomUUID()}${ext}`
+  await fs.writeFile(path.join(dir, filename), Buffer.from(await raw.arrayBuffer()))
+
+  const avatarUrl = `/uploads/profiles/${authUser.id}/${filename}`
+  await db.update(users).set({ avatarUrl, updatedAt: new Date() }).where(eq(users.id, authUser.id))
+  return c.json({ avatarUrl }, 201)
 })
 
 usersRouter.patch('/me', validate(updateProfileSchema, 'json'), async (c) => {
@@ -235,6 +295,7 @@ usersRouter.patch('/me', validate(updateProfileSchema, 'json'), async (c) => {
       fullName: users.fullName,
       phoneNumber: users.phoneNumber,
       avatarUrl: users.avatarUrl,
+      wallpaperUrl: users.wallpaperUrl,
       jobTitle: users.jobTitle,
       department: users.department,
       employeeId: users.employeeId,

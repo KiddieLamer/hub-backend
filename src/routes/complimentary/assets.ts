@@ -1,6 +1,9 @@
 import { Hono } from 'hono'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { eq, and, SQL, ilike, count } from 'drizzle-orm'
+import { eq, and, isNull, SQL, ilike, count } from 'drizzle-orm'
 import { db } from '../../db'
 import { assets, assetLogs, assetMaintenances } from '../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../middleware/auth'
@@ -8,6 +11,7 @@ import { requireModuleAccess } from '../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../middleware/tenant'
 import { parsePagination, paginated } from '../../lib/pagination'
 import { validate, getValidated } from '../../middleware/validate'
+import { UPLOAD_ROOT } from '../../lib/uploads'
 
 type Variables = AuthVariables & TenantVariables
 
@@ -22,7 +26,7 @@ const createAssetSchema = z.object({
   name: z.string().min(1).max(255),
   category: z.string().min(1).max(100),
   brandModel: z.string().max(100).optional(),
-  photoUrl: z.string().url().optional(),
+  photoUrl: z.union([z.string().url(), z.string().startsWith('/uploads/'), z.literal('')]).optional(),
   qrCodeUrl: z.string().url().optional(),
   assignedTo: z.string().uuid().optional(),
   department: z.string().max(100).optional(),
@@ -59,7 +63,7 @@ assetsRouter.get('/', validate(listAssetsQuerySchema, 'query'), async (c) => {
   const tenant = c.get('tenant')
   const { search, status, category } = getValidated<typeof listAssetsQuerySchema>(c, 'query')!
 
-  const conditions: SQL[] = [eq(assets.tenantId, tenant.tenantId)]
+  const conditions: SQL[] = [eq(assets.tenantId, tenant.tenantId), isNull(assets.deletedAt)]
 
   if (search) {
     conditions.push(ilike(assets.name, `%${search}%`))
@@ -91,7 +95,7 @@ assetsRouter.get('/stats', async (c) => {
   const tenant = c.get('tenant')
 
   const allAssets = await db.query.assets.findMany({
-    where: eq(assets.tenantId, tenant.tenantId),
+    where: and(eq(assets.tenantId, tenant.tenantId), isNull(assets.deletedAt)),
     columns: { status: true, condition: true },
   })
 
@@ -136,6 +140,26 @@ assetsRouter.get('/:id', validate(idParamSchema, 'param'), async (c) => {
   })
 
   return c.json({ asset, logs, maintenances })
+})
+
+// Upload foto aset (sebelum asset dibuat)
+assetsRouter.post('/upload-photo', async (c) => {
+  const tenant = c.get('tenant')
+  const body = await c.req.parseBody().catch(() => ({}))
+  const raw = (body as Record<string, unknown>).file
+  if (!(raw instanceof File)) return c.json({ error: 'File gambar wajib diunggah' }, 400)
+  if (raw.size > 5 * 1024 * 1024) return c.json({ error: 'Ukuran gambar maksimal 5 MB' }, 400)
+  const allowed: Record<string, string> = {
+    'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif',
+  }
+  const ext = allowed[raw.type]
+  if (!ext) return c.json({ error: 'Format gambar tidak didukung (JPG/PNG/WebP/GIF)' }, 400)
+
+  const dir = path.join(UPLOAD_ROOT, 'assets', tenant.tenantId)
+  await fs.mkdir(dir, { recursive: true })
+  const filename = `${randomUUID()}${ext}`
+  await fs.writeFile(path.join(dir, filename), Buffer.from(await raw.arrayBuffer()))
+  return c.json({ url: `/uploads/assets/${tenant.tenantId}/${filename}` }, 201)
 })
 
 // Create asset
