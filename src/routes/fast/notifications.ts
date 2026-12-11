@@ -1,7 +1,8 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { and, desc, eq } from 'drizzle-orm'
+import { and, desc, eq, gt } from 'drizzle-orm'
 import { notDeletedUser } from '../../lib/user-scope'
+import { addNotification } from '../../lib/notifications'
 import { authMiddleware, type Variables as AuthVariables } from '../../middleware/auth'
 import { tenantMiddleware, type TenantVariables } from '../../middleware/tenant'
 import { db } from '../../db'
@@ -38,37 +39,24 @@ const pushSchema = z.object({
 
 /**
  * Persist an in-app notification for a user.
- * Used by other modules (approvals, assignments, etc.) to fan out events.
+ * Used by other modules (chat mentions, approvals, assignments, AI) to fan out events.
+ * Implementasi ada di lib/notifications.ts; di-re-export di sini untuk pemanggil lama.
  */
-export async function addNotification(input: {
-  userId: string
-  title: string
-  message?: string
-  type?: string
-  tenantId?: string | null
-}): Promise<{ id: string }> {
-  const [row] = await db
-    .insert(notificationsTable)
-    .values({
-      userId: input.userId,
-      title: input.title,
-      message: input.message ?? null,
-      type: input.type ?? 'info',
-      tenantId: input.tenantId ?? null,
-    })
-    .returning({ id: notificationsTable.id })
-  return row
-}
+export { addNotification, addNotifications } from '../../lib/notifications'
 
 // List the caller's notifications (newest first), paginated.
+// `since` (ISO) → hanya yang lebih baru, untuk polling lonceng / dynamic island.
 notifications.get('/', async (c) => {
   const user = c.get('user')
   const pagination = parsePagination(c)
   const { page, limit } = pagination
   const unreadOnly = c.req.query('unread') === 'true'
+  const sinceRaw = c.req.query('since')
+  const since = sinceRaw ? new Date(sinceRaw) : null
 
   const conditions = [eq(notificationsTable.userId, user.id)]
   if (unreadOnly) conditions.push(eq(notificationsTable.read, false))
+  if (since && !Number.isNaN(since.getTime())) conditions.push(gt(notificationsTable.createdAt, since))
   const where = and(...conditions)
 
   const [rows, totalRows] = await Promise.all([

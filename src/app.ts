@@ -62,6 +62,8 @@ import catalogRecipesRouter from './routes/core/catalog/recipes'
 import catalogAmenityGroupsRouter from './routes/core/catalog/amenity-groups'
 import stockCountsRouter from './routes/core/catalog/stock-counts'
 import ranpoRecommendationsRouter from './routes/fast/ranpo-recommendations'
+import chatRouter from './routes/fast/chat'
+import aiRouter from './routes/fast/ai'
 import catalogUploadsRouter from './routes/core/catalog/uploads'
 import { serveStatic } from '@hono/node-server/serve-static'
 import { UPLOAD_BASE } from './lib/uploads'
@@ -164,6 +166,8 @@ app.route('/api/stock-movements', stockMovementsRouter)
 app.route('/api/hris/shifts', shiftsRouter)
 app.route('/api/notifications', notifications)
 app.route('/api/ranpo/recommendations', ranpoRecommendationsRouter)
+app.route('/api/chat', chatRouter)
+app.route('/api/ai', aiRouter)
 app.route('/api/approvals', approvalsRouter)
 
 // ============ COMPLIMENTARY ============

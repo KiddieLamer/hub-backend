@@ -9,6 +9,9 @@ const envSchema = z.object({
   CORS_ORIGIN: z.string().default('http://localhost:5173'),
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
   DB_POOL_MAX: z.coerce.number().int().positive().default(10),
+  // Kunci untuk mengenkripsi rahasia di DB (API key AI). Min. 32 karakter.
+  // Kosong → turunan JWT_SECRET (cukup untuk dev, jangan untuk production).
+  AI_ENCRYPTION_KEY: z.string().optional(),
 })
 
 // Fail fast with a clear, human-readable message instead of a cryptic

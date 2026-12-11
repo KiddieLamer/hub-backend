@@ -16,6 +16,34 @@ export interface AuditEntry {
 }
 
 /**
+ * Tulis baris audit tanpa Context Hono — untuk aksi yang berjalan di luar
+ * siklus request (mis. balasan AI yang diproses di background).
+ */
+export async function recordAuditRow(
+  tenantId: string,
+  userId: string | null,
+  entry: AuditEntry,
+  meta?: { ipAddress?: string | null; userAgent?: string | null },
+): Promise<void> {
+  try {
+    await db.insert(systemAuditLogs).values({
+      tenantId,
+      userId,
+      action: entry.action,
+      module: entry.module,
+      recordId: entry.recordId ?? null,
+      ipAddress: meta?.ipAddress ?? null,
+      userAgent: meta?.userAgent ?? null,
+      oldValues: entry.oldValues ? JSON.stringify(entry.oldValues) : null,
+      newValues: entry.newValues ? JSON.stringify(entry.newValues) : null,
+    })
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.error('[audit] failed to record entry', entry.action, err)
+  }
+}
+
+/**
  * Record a sensitive mutation into `system_audit_logs`.
  *
  * Best-effort: audit writes must never break the caller's request. On failure
@@ -28,22 +56,10 @@ export async function recordAudit(
   tenantId: string,
   entry: AuditEntry,
 ): Promise<void> {
-  try {
-    const authUser = c.get('user') as { id?: string } | undefined
-    await db.insert(systemAuditLogs).values({
-      tenantId,
-      userId: authUser?.id ?? null,
-      action: entry.action,
-      module: entry.module,
-      recordId: entry.recordId ?? null,
-      ipAddress:
-        c.req.header('x-forwarded-for') || c.req.header('x-real-ip') || null,
-      userAgent: c.req.header('user-agent') || null,
-      oldValues: entry.oldValues ? JSON.stringify(entry.oldValues) : null,
-      newValues: entry.newValues ? JSON.stringify(entry.newValues) : null,
-    })
-  } catch (err) {
-    // eslint-disable-next-line no-console
-    console.error('[audit] failed to record entry', entry.action, err)
-  }
+  const authUser = c.get('user') as { id?: string } | undefined
+  await recordAuditRow(tenantId, authUser?.id ?? null, entry, {
+    ipAddress:
+      c.req.header('x-forwarded-for') || c.req.header('x-real-ip') || null,
+    userAgent: c.req.header('user-agent') || null,
+  })
 }

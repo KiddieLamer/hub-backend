@@ -13,6 +13,11 @@ export const notifications = pgTable(
     title: varchar('title', { length: 255 }).notNull(),
     message: text('message'),
     type: varchar('type', { length: 50 }).default('info').notNull(),
+    // Modul + record asal (mis. 'projects' + task id) supaya notifikasi bisa
+    // dibuka di window yang tepat (lonceng / dynamic island).
+    module: varchar('module', { length: 50 }),
+    recordId: uuid('record_id'),
+    actionUrl: varchar('action_url', { length: 255 }),
     read: boolean('read').default(false).notNull(),
     readAt: timestamp('read_at'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
