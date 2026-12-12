@@ -31,6 +31,7 @@ export { posSessions, posConfigs, type PosSession, type NewPosSession, type PosC
 export { hrContracts, type HrContract, type NewHrContract } from './hr-contracts'
 export { stockPickings, stockPickingMoves, type StockPicking, type NewStockPicking, type StockPickingMove, type NewStockPickingMove } from './stock-pickings'
 export { bankStatements, bankStatementLines, type BankStatement, type NewBankStatement, type BankStatementLine, type NewBankStatementLine } from './bank-statements'
+export { leadStages, leads, type LeadStage, type NewLeadStage, type Lead, type NewLead } from './crm-leads'
 export { goodsReceiptLines, type GoodsReceiptLine, type NewGoodsReceiptLine } from './goods-receipt-lines'
 export { purchaseRequestItems, type PurchaseRequestItem, type NewPurchaseRequestItem } from './purchase-request-items'
 export { vendors, type Vendor, type NewVendor } from './vendors'

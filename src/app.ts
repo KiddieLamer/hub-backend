@@ -20,6 +20,7 @@ import clientsRouter from './routes/core/crm/clients'
 import bookingsRouter from './routes/core/crm/bookings'
 import warrantiesRouter from './routes/core/crm/warranties'
 import quotationRouter from './routes/core/crm/quotations'
+import leadsRouter from './routes/core/crm/leads'
 
 // Core - HRIS
 import attendancesRouter from './routes/core/hris/attendances'
@@ -138,6 +139,7 @@ app.route('/api/clients', clientsRouter)
 app.route('/api/bookings', bookingsRouter)
 app.route('/api/warranties', warrantiesRouter)
 app.route('/api/quotations', quotationRouter)
+app.route('/api/crm/leads', leadsRouter)
 app.route('/api/hris/attendances', attendancesRouter)
 app.route('/api/hris/leaves', leavesRouter)
 app.route('/api/hris/overtime', overtimeRouter)
