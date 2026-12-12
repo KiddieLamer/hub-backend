@@ -7,6 +7,7 @@ import { authMiddleware, type Variables as AuthVariables } from '../../../middle
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
 import { parsePagination, paginated } from '../../../lib/pagination'
+import { platformScopeGuard } from '../../../lib/platform-scope'
 import { validate, getValidated } from '../../../middleware/validate'
 
 type Variables = AuthVariables & TenantVariables
@@ -14,6 +15,7 @@ type Variables = AuthVariables & TenantVariables
 const catalogLocationsRouter = new Hono<{ Variables: Variables }>()
 catalogLocationsRouter.use('*', authMiddleware)
 catalogLocationsRouter.use('*', tenantMiddleware)
+catalogLocationsRouter.use('*', platformScopeGuard('/api/catalog/locations', (c) => c.json(paginated('locations', [], 0, parsePagination(c)))))
 catalogLocationsRouter.use('*', requireModuleAccess('catalog:read', 'catalog:write'))
 
 const locationSchema = z.object({

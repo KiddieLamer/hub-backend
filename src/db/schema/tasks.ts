@@ -3,6 +3,7 @@ import { projects } from './projects'
 import { kanbanColumns } from './kanban-columns'
 import { projectMilestones } from './project-milestones'
 import { users } from './users'
+import { tenants } from './tenants'
 
 export const tasks = pgTable('tasks', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -32,6 +33,7 @@ export const tasks = pgTable('tasks', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
   deletedAt: timestamp('deleted_at'),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
 })
 
 export type Task = typeof tasks.$inferSelect

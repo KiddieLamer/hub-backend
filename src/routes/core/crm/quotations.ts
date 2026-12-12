@@ -1,8 +1,11 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { eq, and, or, ilike, count, isNull, type SQL } from 'drizzle-orm'
+import { eq, and, or, ilike, count, isNull, inArray, sql, type SQL } from 'drizzle-orm'
 import { db } from '../../../db'
-import { quotations, quotationItems, invoices, projects, tenants } from '../../../db/schema'
+import { quotations, quotationItems, invoices, invoiceItems, projects, tenants, clients, catalogItems, financeTaxCodes } from '../../../db/schema'
+import { toCents, fromCents, lineAmountCents, taxCents, quantizeMoney, sumCents, derivedRatePercent } from '../../../lib/money'
+import { nextDocumentNumber } from '../../../lib/document-sequences'
+import { recordAudit } from '../../../lib/audit'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccessExcept, hasModulePermission } from '../../../middleware/rbac'
 import { requireApprover, checkApprover } from '../../../lib/approvals'
@@ -36,18 +39,41 @@ async function quotationWithItems(id: string) {
   return { ...quotation, items }
 }
 
+/** Error berstatus HTTP yang dilempar dari dalam transaksi untuk rollback + pemetaan respons. */
+class HttpError extends Error {
+  status: 400 | 404 | 409
+  constructor(status: 400 | 404 | 409, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
 quotationRouter.use('*', authMiddleware)
 quotationRouter.use('*', tenantMiddleware)
+// Platform scope ('*') hanya diizinkan pada GET list (handler sudah mengimplementasikan
+// scope); endpoint lain ditolak 400, bukan lolos dengan filter uuid '*'.
+quotationRouter.use('*', async (c, next) => {
+  const tenant = c.get('tenant')
+  if (tenant?.tenantId === '*') {
+    const allowed = c.req.method === 'GET' && (c.req.path === '/api/quotations' || c.req.path === '/api/quotations/')
+    if (!allowed) return c.json({ error: 'Tenant context required' }, 400)
+  }
+  await next()
+})
 quotationRouter.use('*', requireModuleAccessExcept('crm:read', 'crm:write', [{ suffix: '/approve' }, { suffix: '/status' }]))
+
+const MONEY_RE = /^\d+(\.\d{1,2})?$/
+const QTY_RE = /^\d+(\.\d{1,4})?$/
 
 const createItemSchema = z.object({
   catalogItemId: z.string().uuid().nullable().optional(),
+  taxCodeId: z.string().uuid().nullable().optional(),
   itemName: z.string().min(1).max(255),
   description: z.string().nullable().optional(),
-  quantity: z.string().min(1),
+  quantity: z.string().regex(QTY_RE, 'quantity harus desimal non-negatif'),
   unit: z.string().max(50).default('pcs'),
-  unitPrice: z.string().min(1),
-  unitCostPrice: z.string().default('0.00'),
+  unitPrice: z.string().regex(MONEY_RE, 'unitPrice harus uang skala-2'),
+  unitCostPrice: z.string().regex(MONEY_RE, 'unitCostPrice harus uang skala-2').default('0.00'),
 })
 
 const createQuotationSchema = z.object({
@@ -55,13 +81,37 @@ const createQuotationSchema = z.object({
   title: z.string().min(1).max(255),
   issueDate: z.string().min(1),
   validUntil: z.string().min(1),
-  discountAmount: z.string().default('0.00'),
-  taxAmount: z.string().default('0.00'),
+  discountAmount: z.string().regex(MONEY_RE, 'discountAmount harus uang skala-2').default('0.00'),
+  taxAmount: z.string().regex(MONEY_RE, 'taxAmount harus uang skala-2').default('0.00'),
   notes: z.string().nullable().optional(),
   items: z.array(createItemSchema).min(1),
 })
 
 const updateQuotationSchema = createQuotationSchema.partial()
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0]
+type TaxCodeRow = { id: string; code: string; name: string; type: string; rate: string }
+
+/** Resolve tax code per line: wajib milik tenant yang sama dan aktif (P1). */
+async function resolveTaxCodes(
+  tx: Tx,
+  tenantId: string,
+  ids: Array<string | null | undefined>,
+): Promise<Map<string, TaxCodeRow>> {
+  const clean = [...new Set(ids.filter(Boolean) as string[])]
+  const map = new Map<string, TaxCodeRow>()
+  if (clean.length === 0) return map
+  const rows = await tx
+    .select({ id: financeTaxCodes.id, code: financeTaxCodes.code, name: financeTaxCodes.name, type: financeTaxCodes.type, rate: financeTaxCodes.rate, isActive: financeTaxCodes.isActive })
+    .from(financeTaxCodes)
+    .where(and(inArray(financeTaxCodes.id, clean), eq(financeTaxCodes.tenantId, tenantId)))
+  for (const r of rows) {
+    if (!r.isActive) throw new HttpError(400, 'Tax code is inactive')
+    map.set(r.id, r)
+  }
+  if (map.size !== clean.length) throw new HttpError(400, 'Tax code not found in this tenant')
+  return map
+}
 
 const approveBodySchema = z.object({
   approved: z.boolean(),
@@ -70,7 +120,7 @@ const approveBodySchema = z.object({
 
 quotationRouter.get('/', async (c) => {
   const tenant = c.get('tenant')
-  const { search, status } = c.req.query()
+  const { search, status, clientId } = c.req.query()
   const { page, limit, offset } = parsePagination(c)
   const platformScope = isPlatformScope(c)
 
@@ -91,6 +141,9 @@ quotationRouter.get('/', async (c) => {
   }
   if (status) {
     whereClause = and(whereClause, eq(quotations.status, status))!
+  }
+  if (clientId) {
+    whereClause = and(whereClause, eq(quotations.clientId, clientId))!
   }
 
   const [data, totalRows] = await Promise.all([
@@ -131,7 +184,7 @@ quotationRouter.get('/stats', async (c) => {
     declined: allQuotations.filter((q: any) => q.status === 'declined').length,
     expired: allQuotations.filter((q: any) => q.status === 'expired').length,
     converted: allQuotations.filter((q: any) => q.status === 'converted_to_invoice').length,
-    totalValue: allQuotations.reduce((sum: number, q: any) => sum + parseFloat(q.grandTotal), 0),
+    totalValue: Number(fromCents(sumCents(allQuotations.map((q: any) => toCents(q.grandTotal))))),
   }
 
   return c.json({ stats })
@@ -157,62 +210,95 @@ quotationRouter.post('/', validate(createQuotationSchema, 'json'), async (c) => 
   const user = c.get('user')
   const body = getValidated<typeof createQuotationSchema>(c, 'json')!
 
-  const now = new Date()
-  const datePart = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
-  const rand = String(Math.floor(Math.random() * 10000)).padStart(4, '0')
-  const quotationNumber = `QUO-${datePart}-${Date.now()}-${rand}`
-
-  let subtotal = '0.00'
-  const itemsData = body.items.map((item) => {
-    const total = parseFloat(item.quantity) * parseFloat(item.unitPrice)
-    subtotal = (parseFloat(subtotal) + total).toFixed(2)
-    return {
-      ...item,
-      totalPrice: total.toFixed(2),
-    }
+  // clientId wajib milik tenant yang sama dan belum terhapus (parity bookings/invoices).
+  const clientRow = await db.query.clients.findFirst({
+    where: and(eq(clients.id, body.clientId), eq(clients.tenantId, tenant.tenantId), isNull(clients.deletedAt)),
   })
+  if (!clientRow) return c.json({ error: 'Client not found in this tenant' }, 400)
 
-  const grandTotal = (
-    parseFloat(subtotal) -
-    parseFloat(body.discountAmount) +
-    parseFloat(body.taxAmount)
-  ).toFixed(2)
+  try {
+    const createdId = await db.transaction(async (tx) => {
+      const providedCatalogIds = [...new Set(body.items.map((i) => i.catalogItemId).filter(Boolean) as string[])]
+      if (providedCatalogIds.length > 0) {
+        const owned = await tx
+          .select({ id: catalogItems.id })
+          .from(catalogItems)
+          .where(and(inArray(catalogItems.id, providedCatalogIds), eq(catalogItems.tenantId, tenant.tenantId)))
+        if (owned.length !== providedCatalogIds.length) {
+          throw new HttpError(400, 'Catalog item not found in this tenant')
+        }
+      }
 
-  const [quotation] = await db
-    .insert(quotations)
-    .values({
-      tenantId: tenant.tenantId,
-      quotationNumber,
-      clientId: body.clientId,
-      createdBy: user.id,
-      title: body.title,
-      issueDate: body.issueDate,
-      validUntil: body.validUntil,
-      subtotal,
-      discountAmount: body.discountAmount,
-      taxAmount: body.taxAmount,
-      grandTotal,
-      notes: body.notes,
+      // Pajak per line (P1): bila ada item berkode, pajak header = Σ pajak line berkode
+      // (snapshot tarif saat dibuat); selain itu jalur legacy taxAmount absolut dipertahankan.
+      const taxCodes = await resolveTaxCodes(tx, tenant.tenantId, body.items.map((i) => i.taxCodeId))
+      const lineCents = body.items.map((item) => lineAmountCents(item.quantity, item.unitPrice))
+      const lineTaxCents = body.items.map((item, i) => {
+        const code = item.taxCodeId ? taxCodes.get(item.taxCodeId) : undefined
+        return code ? taxCents(lineCents[i], code.rate) : 0n
+      })
+      const subtotalCents = sumCents(lineCents)
+      const discountCents = toCents(body.discountAmount)
+      const taxCentsValue = taxCodes.size > 0 ? sumCents(lineTaxCents) : toCents(body.taxAmount)
+      const grandCents = subtotalCents - discountCents + taxCentsValue
+
+      const quotationNumber = await nextDocumentNumber(tx, tenant.tenantId, 'quotation')
+
+      const [quotation] = await tx
+        .insert(quotations)
+        .values({
+          tenantId: tenant.tenantId,
+          quotationNumber,
+          clientId: body.clientId,
+          createdBy: user.id,
+          title: body.title,
+          issueDate: body.issueDate,
+          validUntil: body.validUntil,
+          status: 'draft',
+          subtotal: fromCents(subtotalCents),
+          discountAmount: fromCents(discountCents),
+          taxAmount: fromCents(taxCentsValue),
+          grandTotal: fromCents(grandCents),
+          notes: body.notes ?? null,
+        })
+        .returning()
+
+      await tx.insert(quotationItems).values(
+        body.items.map((item, i) => {
+          const code = item.taxCodeId ? taxCodes.get(item.taxCodeId) : undefined
+          return {
+            quotationId: quotation.id,
+            catalogItemId: item.catalogItemId || null,
+            itemName: item.itemName,
+            description: item.description || null,
+            quantity: item.quantity,
+            unit: item.unit,
+            unitPrice: quantizeMoney(item.unitPrice),
+            unitCostPrice: quantizeMoney(item.unitCostPrice),
+            totalPrice: fromCents(lineCents[i]),
+            taxCodeId: code ? code.id : null,
+            taxCodeSnapshot: code ? code.code : null,
+            taxRateSnapshot: code ? quantizeMoney(code.rate) : null,
+            taxAmount: fromCents(lineTaxCents[i]),
+          }
+        }),
+      )
+
+      return quotation.id
     })
-    .returning()
 
-  for (const item of itemsData) {
-    await db.insert(quotationItems).values({
-      quotationId: quotation.id,
-      catalogItemId: item.catalogItemId || null,
-      itemName: item.itemName,
-      description: item.description || null,
-      quantity: item.quantity,
-      unit: item.unit,
-      unitPrice: item.unitPrice,
-      unitCostPrice: item.unitCostPrice,
-      totalPrice: item.totalPrice,
+    const result = await quotationWithItems(createdId)
+    await recordAudit(c, tenant.tenantId, {
+      action: 'quotation.create',
+      module: 'crm',
+      recordId: createdId,
+      newValues: { quotationNumber: result?.quotationNumber, clientId: result?.clientId, grandTotal: result?.grandTotal, status: result?.status },
     })
+    return c.json({ quotation: result }, 201)
+  } catch (err) {
+    if (err instanceof HttpError) return c.json({ error: err.message }, err.status)
+    throw err
   }
-
-  const result = await quotationWithItems(quotation.id)
-
-  return c.json({ quotation: result }, 201)
 })
 
 quotationRouter.patch('/:id', validate(updateQuotationSchema, 'json'), async (c) => {
@@ -229,50 +315,98 @@ quotationRouter.patch('/:id', validate(updateQuotationSchema, 'json'), async (c)
   })
   if (!existing) return c.json({ error: 'Quotation not found' }, 404)
 
-  const updateData: Record<string, any> = { updatedAt: new Date() }
-  if (body.clientId) updateData.clientId = body.clientId
-  if (body.title) updateData.title = body.title
-  if (body.issueDate) updateData.issueDate = body.issueDate
-  if (body.validUntil) updateData.validUntil = body.validUntil
-  if (body.discountAmount) updateData.discountAmount = body.discountAmount
-  if (body.taxAmount) updateData.taxAmount = body.taxAmount
-  if (body.notes !== undefined) updateData.notes = body.notes
-
-  if (body.items) {
-    await db.delete(quotationItems).where(eq(quotationItems.quotationId, id))
-    for (const item of body.items) {
-      const total = parseFloat(item.quantity) * parseFloat(item.unitPrice)
-      await db.insert(quotationItems).values({
-        quotationId: id,
-        catalogItemId: item.catalogItemId || null,
-        itemName: item.itemName,
-        description: item.description || null,
-        quantity: item.quantity,
-        unit: item.unit,
-        unitPrice: item.unitPrice,
-        unitCostPrice: item.unitCostPrice,
-        totalPrice: total.toFixed(2),
-      })
-    }
+  // Terkunci setelah accepted/terkonversi: perubahan harga tidak boleh mengubah
+  // dokumen yang sudah disepakati atau invoice yang sudah terbit darinya.
+  if (existing.status === 'accepted' || existing.status === 'converted_to_invoice') {
+    return c.json({ error: 'Quotation sudah accepted/terkonversi dan tidak dapat diubah' }, 409)
   }
 
-  const newSubtotal = body.items
-    ? body.items.reduce((sum: number, item: any) => sum + parseFloat(item.quantity) * parseFloat(item.unitPrice), 0).toFixed(2)
-    : existing.subtotal
-  const newDiscount = body.discountAmount || existing.discountAmount
-  const newTax = body.taxAmount || existing.taxAmount
-  updateData.subtotal = newSubtotal
-  updateData.grandTotal = (parseFloat(newSubtotal) - parseFloat(newDiscount) + parseFloat(newTax)).toFixed(2)
+  if (body.clientId !== undefined) {
+    const clientRow = await db.query.clients.findFirst({
+      where: and(eq(clients.id, body.clientId), eq(clients.tenantId, tenant.tenantId), isNull(clients.deletedAt)),
+    })
+    if (!clientRow) return c.json({ error: 'Client not found in this tenant' }, 400)
+  }
 
-  const [updated] = await db
-    .update(quotations)
-    .set(updateData)
-    .where(and(eq(quotations.id, id), eq(quotations.tenantId, tenant.tenantId)))
-    .returning()
+  try {
+    const updatedId = await db.transaction(async (tx) => {
+      let lineCents: bigint[] | null = null
+      let lineTaxCents: bigint[] | null = null
+      let taxCodes = new Map<string, TaxCodeRow>()
+      if (body.items) {
+        const providedCatalogIds = [...new Set(body.items.map((i) => i.catalogItemId).filter(Boolean) as string[])]
+        if (providedCatalogIds.length > 0) {
+          const owned = await tx
+            .select({ id: catalogItems.id })
+            .from(catalogItems)
+            .where(and(inArray(catalogItems.id, providedCatalogIds), eq(catalogItems.tenantId, tenant.tenantId)))
+          if (owned.length !== providedCatalogIds.length) {
+            throw new HttpError(400, 'Catalog item not found in this tenant')
+          }
+        }
+        taxCodes = await resolveTaxCodes(tx, tenant.tenantId, body.items.map((i) => i.taxCodeId))
+        lineCents = body.items.map((item) => lineAmountCents(item.quantity, item.unitPrice))
+        lineTaxCents = body.items.map((item, i) => {
+          const code = item.taxCodeId ? taxCodes.get(item.taxCodeId) : undefined
+          return code ? taxCents(lineCents![i], code.rate) : 0n
+        })
+        await tx.delete(quotationItems).where(eq(quotationItems.quotationId, id))
+        await tx.insert(quotationItems).values(
+          body.items.map((item, i) => {
+            const code = item.taxCodeId ? taxCodes.get(item.taxCodeId) : undefined
+            return {
+              quotationId: id,
+              catalogItemId: item.catalogItemId || null,
+              itemName: item.itemName,
+              description: item.description || null,
+              quantity: item.quantity,
+              unit: item.unit,
+              unitPrice: quantizeMoney(item.unitPrice),
+              unitCostPrice: quantizeMoney(item.unitCostPrice),
+              totalPrice: fromCents(lineCents![i]),
+              taxCodeId: code ? code.id : null,
+              taxCodeSnapshot: code ? code.code : null,
+              taxRateSnapshot: code ? quantizeMoney(code.rate) : null,
+              taxAmount: fromCents(lineTaxCents![i]),
+            }
+          }),
+        )
+      }
 
-  const result = await quotationWithItems(updated.id)
+      const subtotalCents = lineCents ? sumCents(lineCents) : toCents(existing.subtotal)
+      const discountCents = body.discountAmount !== undefined ? toCents(body.discountAmount) : toCents(existing.discountAmount)
+      // Bila items baru memakai tax code, header pajak mengikuti Σ pajak line;
+      // selain itu jalur taxAmount absolut lama dipertahankan.
+      const taxCentsValue = lineTaxCents && taxCodes.size > 0
+        ? sumCents(lineTaxCents)
+        : body.taxAmount !== undefined ? toCents(body.taxAmount) : toCents(existing.taxAmount)
 
-  return c.json({ quotation: result })
+      const updateData: Record<string, any> = {
+        updatedAt: new Date(),
+        subtotal: fromCents(subtotalCents),
+        discountAmount: fromCents(discountCents),
+        taxAmount: fromCents(taxCentsValue),
+        grandTotal: fromCents(subtotalCents - discountCents + taxCentsValue),
+      }
+      if (body.clientId !== undefined) updateData.clientId = body.clientId
+      if (body.title !== undefined) updateData.title = body.title
+      if (body.issueDate !== undefined) updateData.issueDate = body.issueDate
+      if (body.validUntil !== undefined) updateData.validUntil = body.validUntil
+      if (body.notes !== undefined) updateData.notes = body.notes
+
+      const [updated] = await tx
+        .update(quotations)
+        .set(updateData)
+        .where(and(eq(quotations.id, id), eq(quotations.tenantId, tenant.tenantId)))
+        .returning()
+      return updated.id
+    })
+
+    return c.json({ quotation: await quotationWithItems(updatedId) })
+  } catch (err) {
+    if (err instanceof HttpError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
 })
 
 // Status transitions. Leaving pending_approval (→ sent / accepted) requires
@@ -352,6 +486,13 @@ quotationRouter.post('/:id/status', validate(updateQuotationStatusSchema, 'json'
     return c.json({ error: 'Quotation not found' }, 404)
   }
 
+  await recordAudit(c, tenant.tenantId, {
+    action: 'quotation.status',
+    module: 'crm',
+    recordId: updated.id,
+    oldValues: { status: existing.status },
+    newValues: { status: updated.status, ...(rejectionReason ? { rejectionReason } : {}) },
+  })
   return c.json({ quotation: updated })
 })
 
@@ -396,6 +537,12 @@ quotationRouter.post(
       .where(and(eq(quotations.id, id), eq(quotations.tenantId, tenant.tenantId)))
       .returning()
 
+    await recordAudit(c, tenant.tenantId, {
+      action: 'quotation.approve',
+      module: 'crm',
+      recordId: updated.id,
+      newValues: { approved: body.approved, status: updated.status },
+    })
     return c.json({ quotation: updated })
   },
 )
@@ -405,42 +552,138 @@ quotationRouter.post('/:id/convert-to-invoice', async (c) => {
   const user = c.get('user')
   const { id } = c.req.param()
 
-  const quotation = await db.query.quotations.findFirst({
-    where: and(eq(quotations.id, id), eq(quotations.tenantId, tenant.tenantId)),
-  })
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const ymd = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 
-  if (!quotation) return c.json({ error: 'Quotation not found' }, 404)
-  if (quotation.status !== 'accepted') return c.json({ error: 'Quotation must be accepted first' }, 400)
-  Object.assign(quotation, { items: await db.select().from(quotationItems).where(eq(quotationItems.quotationId, quotation.id)) })
+  try {
+    const invoice = await db.transaction(async (tx) => {
+      // Statement pertama: kunci baris quotation (id + tenant) — serialisasi konversi per quotation.
+      const lockedRows = await tx.execute(sql`
+        select id, client_id, status, subtotal, discount_amount, tax_amount, grand_total, notes, converted_invoice_id
+        from quotations
+        where id = ${id} and tenant_id = ${tenant.tenantId}
+        for update
+      `)
+      const q = (lockedRows as unknown as Array<Record<string, unknown>>)[0] as {
+        id: string; client_id: string; status: string; subtotal: string;
+        discount_amount: string; tax_amount: string; grand_total: string;
+        notes: string | null; converted_invoice_id: string | null
+      } | undefined
+      if (!q) throw new HttpError(404, 'Quotation not found')
+      if (q.converted_invoice_id) throw new HttpError(409, 'Quotation already converted to invoice')
+      if (q.status !== 'accepted') throw new HttpError(400, 'Quotation must be accepted first')
 
-  const now = new Date()
-  const datePart = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
-  const seq = String(1).padStart(3, '0')
-  const invoiceNumber = `INV-${datePart}-${seq}`
+      // Client direvalidasi ulang pada saat konversi (tenant sama, belum terhapus).
+      const clientRow = await tx.query.clients.findFirst({
+        where: and(eq(clients.id, q.client_id), eq(clients.tenantId, tenant.tenantId), isNull(clients.deletedAt)),
+        columns: { id: true },
+      })
+      if (!clientRow) throw new HttpError(400, 'Client not found in this tenant')
 
-  const [invoice] = await db
-    .insert(invoices)
-    .values({
-      tenantId: tenant.tenantId,
-      invoiceNumber,
-      clientId: quotation.clientId,
-      createdBy: user.id,
-      issueDate: now.toISOString().split('T')[0],
-      dueDate: new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-      subtotal: quotation.subtotal,
-      discountAmount: quotation.discountAmount,
-      taxAmount: quotation.taxAmount,
-      grandTotal: quotation.grandTotal,
-      notes: quotation.notes,
+      const items = await tx.select().from(quotationItems).where(eq(quotationItems.quotationId, q.id))
+      if (items.length === 0) throw new HttpError(400, 'Quotation has no items')
+
+      // catalogItemId yang tidak lagi milik tenant ini dinetralkan, bukan menggagalkan konversi.
+      const catalogIds = [...new Set(items.map((i) => i.catalogItemId).filter(Boolean) as string[])]
+      const ownedCatalog = new Set<string>()
+      if (catalogIds.length > 0) {
+        const rows = await tx
+          .select({ id: catalogItems.id })
+          .from(catalogItems)
+          .where(and(inArray(catalogItems.id, catalogIds), eq(catalogItems.tenantId, tenant.tenantId)))
+        for (const r of rows) ownedCatalog.add(r.id)
+      }
+
+      // Tax code yang masih milik tenant ini dipertahankan rujukannya; snapshot
+      // kode/tarif/nominal disalin apa adanya agar riwayat tidak berubah oleh master.
+      const taxIds = [...new Set(items.map((i) => i.taxCodeId).filter(Boolean) as string[])]
+      const ownedTax = new Set<string>()
+      if (taxIds.length > 0) {
+        const rows = await tx
+          .select({ id: financeTaxCodes.id })
+          .from(financeTaxCodes)
+          .where(and(inArray(financeTaxCodes.id, taxIds), eq(financeTaxCodes.tenantId, tenant.tenantId)))
+        for (const r of rows) ownedTax.add(r.id)
+      }
+
+      // Total dihitung ulang dari items dalam cents. Bila quotation membawa snapshot
+      // pajak per line (P1), pajak header = Σ snapshot line; selain itu snapshot
+      // absolut header quotation dipertahankan (jalur legacy).
+      const lineCents = items.map((item) => lineAmountCents(item.quantity, item.unitPrice))
+      const subtotalCents = sumCents(lineCents)
+      const discountCents = toCents(q.discount_amount)
+      const hasLineTax = items.some((i) => i.taxCodeId || toCents(i.taxAmount) > 0n)
+      const taxCentsValue = hasLineTax ? sumCents(items.map((i) => toCents(i.taxAmount))) : toCents(q.tax_amount)
+      const grandCents = subtotalCents - discountCents + taxCentsValue
+
+      const now = new Date()
+      const invoiceNumber = await nextDocumentNumber(tx, tenant.tenantId, 'invoice', now)
+
+      const [inv] = await tx
+        .insert(invoices)
+        .values({
+          tenantId: tenant.tenantId,
+          invoiceNumber,
+          clientId: q.client_id,
+          createdBy: user.id,
+          issueDate: ymd(now),
+          dueDate: ymd(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 30)),
+          status: 'draft',
+          subtotal: fromCents(subtotalCents),
+          taxRate: derivedRatePercent(taxCentsValue, subtotalCents),
+          taxAmount: fromCents(taxCentsValue),
+          discountAmount: fromCents(discountCents),
+          grandTotal: fromCents(grandCents),
+          notes: q.notes,
+        })
+        .returning()
+
+      await tx.insert(invoiceItems).values(
+        items.map((item, i) => ({
+          invoiceId: inv.id,
+          catalogItemId: item.catalogItemId && ownedCatalog.has(item.catalogItemId) ? item.catalogItemId : null,
+          itemName: item.itemName,
+          description: item.description ?? null,
+          quantity: item.quantity,
+          unitPrice: quantizeMoney(item.unitPrice),
+          amount: fromCents(lineCents[i]),
+          taxCodeId: item.taxCodeId && ownedTax.has(item.taxCodeId) ? item.taxCodeId : null,
+          taxCodeSnapshot: item.taxCodeSnapshot ?? null,
+          taxRateSnapshot: item.taxRateSnapshot ?? null,
+          taxAmount: item.taxAmount,
+        })),
+      )
+
+      // Conditional update anti-double-convert: hanya quotation yang masih accepted
+      // dan belum terkonversi yang boleh ditandai. Nol baris → rollback seluruh transaksi.
+      const claimed = await tx
+        .update(quotations)
+        .set({ status: 'converted_to_invoice', convertedInvoiceId: inv.id, updatedAt: new Date() })
+        .where(and(
+          eq(quotations.id, id),
+          eq(quotations.tenantId, tenant.tenantId),
+          eq(quotations.status, 'accepted'),
+          isNull(quotations.convertedInvoiceId),
+        ))
+        .returning({ id: quotations.id })
+      if (claimed.length === 0) throw new HttpError(409, 'Quotation already converted to invoice')
+
+      return inv
     })
-    .returning()
-
-  await db
-    .update(quotations)
-    .set({ status: 'converted_to_invoice', convertedInvoiceId: invoice.id, updatedAt: new Date() })
-    .where(and(eq(quotations.id, id), eq(quotations.tenantId, tenant.tenantId)))
-
-  return c.json({ invoice }, 201)
+    await recordAudit(c, tenant.tenantId, {
+      action: 'quotation.convert_to_invoice',
+      module: 'crm',
+      recordId: id,
+      newValues: { invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber },
+    })
+    return c.json({ invoice }, 201)
+  } catch (err) {
+    if (err instanceof HttpError) return c.json({ error: err.message }, err.status)
+    if ((err as { code?: string })?.code === '23505') {
+      return c.json({ error: 'Invoice number already exists' }, 409)
+    }
+    throw err
+  }
 })
 
 quotationRouter.post('/:id/convert-to-project', async (c) => {

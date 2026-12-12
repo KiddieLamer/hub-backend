@@ -1,4 +1,5 @@
-import { pgTable, uuid, varchar, integer, decimal, timestamp } from 'drizzle-orm/pg-core'
+import { pgTable, uuid, varchar, text, integer, decimal, timestamp, uniqueIndex } from 'drizzle-orm/pg-core'
+import { sql } from 'drizzle-orm'
 import { users } from './users'
 import { tenants } from './tenants'
 
@@ -15,9 +16,17 @@ export const payrolls = pgTable('payrolls', {
   status: varchar('status', { length: 20 }).default('draft').notNull(),
   approvedBy: uuid('approved_by').references(() => users.id, { onDelete: 'set null' }),
   paidAt: timestamp('paid_at'),
+  voidedAt: timestamp('voided_at'),
+  voidedBy: uuid('voided_by').references(() => users.id, { onDelete: 'set null' }),
+  voidReason: text('void_reason'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
-})
+  deletedAt: timestamp('deleted_at'),
+}, (table) => ({
+  tenantUserPeriodUq: uniqueIndex('payrolls_tenant_user_period_uq')
+    .on(table.tenantId, table.userId, table.periodYear, table.periodMonth)
+    .where(sql`${table.deletedAt} is null`),
+}))
 
 export type Payroll = typeof payrolls.$inferSelect
 export type NewPayroll = typeof payrolls.$inferInsert

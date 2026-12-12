@@ -5,9 +5,9 @@ import { authMiddleware, type Variables as AuthVariables } from '../../middlewar
 import { requireModuleAccess } from '../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../middleware/tenant'
 import { z } from 'zod'
-import { eq, and, inArray, count } from 'drizzle-orm'
+import { eq, and, inArray, count, isNull, sql } from 'drizzle-orm'
 import { parsePagination, paginated } from '../../lib/pagination'
-import { recordAudit } from '../../lib/audit'
+import { recordAudit, recordAuditTx } from '../../lib/audit'
 import { validate, getValidated } from '../../middleware/validate'
 
 type Variables = AuthVariables & TenantVariables
@@ -16,7 +16,21 @@ const rolesRouter = new Hono<{ Variables: Variables }>()
 
 rolesRouter.use('*', authMiddleware)
 rolesRouter.use('*', tenantMiddleware)
+rolesRouter.use('*', async (c, next) => {
+  const t = c.get('tenant')
+  if (t?.tenantId === '*') {
+    if (c.req.method !== 'GET') return c.json({ error: 'Tenant context required' }, 400)
+    c.set('tenant', { ...t, tenantId: '00000000-0000-0000-0000-000000000000' })
+  }
+  await next()
+})
 rolesRouter.use('*', requireModuleAccess('roles:read', 'roles:write'))
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+function auditMeta(c: any) {
+  return { ipAddress: c.req.header('x-forwarded-for') || c.req.header('x-real-ip') || null, userAgent: c.req.header('user-agent') || null }
+}
 
 const createRoleSchema = z.object({
   name: z.string().min(1).max(100),
@@ -38,11 +52,11 @@ rolesRouter.get('/', async (c) => {
 
   const [tenantRoles, totalRows] = await Promise.all([
     db.query.roles.findMany({
-      where: eq(roles.tenantId, tenant.tenantId),
+      where: and(eq(roles.tenantId, tenant.tenantId), isNull(roles.deletedAt)),
       limit: pagination.limit,
       offset: pagination.offset,
     }),
-    db.select({ total: count() }).from(roles).where(eq(roles.tenantId, tenant.tenantId)),
+    db.select({ total: count() }).from(roles).where(and(eq(roles.tenantId, tenant.tenantId), isNull(roles.deletedAt))),
   ])
 
   const roleIds = tenantRoles.map((r) => r.id)
@@ -59,6 +73,7 @@ rolesRouter.get('/', async (c) => {
       .innerJoin(roles, eq(rolePermissions.roleId, roles.id))
       .where(and(
         eq(roles.tenantId, tenant.tenantId),
+        isNull(roles.deletedAt),
         inArray(rolePermissions.roleId, roleIds),
       ))
     for (const row of rows) {
@@ -94,40 +109,52 @@ rolesRouter.post('/', validate(createRoleSchema, 'json'), async (c) => {
 
   const body = getValidated<typeof createRoleSchema>(c, 'json')!
 
-  const existing = await db.query.roles.findFirst({
-    where: and(eq(roles.tenantId, tenant.tenantId), eq(roles.name, body.name)),
-  })
-  if (existing) return c.json({ error: 'Role name already exists in this tenant' }, 409)
+  try {
+    const role = await db.transaction(async (tx) => {
+      const existing = await tx.query.roles.findFirst({
+        where: and(eq(roles.tenantId, tenant.tenantId), eq(roles.name, body.name), isNull(roles.deletedAt)),
+      })
+      if (existing) throw Object.assign(new Error('Role name already exists in this tenant'), { httpStatus: 409 })
 
-  const [role] = await db.insert(roles).values({
-    tenantId: tenant.tenantId,
-    name: body.name,
-    description: body.description,
-  }).returning()
+      const [row] = await tx.insert(roles).values({
+        tenantId: tenant.tenantId,
+        name: body.name,
+        description: body.description,
+      }).returning()
 
-  if (body.permissionIds && body.permissionIds.length > 0) {
-    const permIds = [...new Set(body.permissionIds)]
-    const validPerms = await db.query.permissions.findMany({
-      where: (permissions, { inArray }) => inArray(permissions.id, permIds),
-      columns: { id: true },
+      if (body.permissionIds && body.permissionIds.length > 0) {
+        const permIds = [...new Set(body.permissionIds)]
+        const validPerms = await tx.query.permissions.findMany({
+          where: (permissions, { inArray }) => inArray(permissions.id, permIds),
+          columns: { id: true },
+        })
+        const validIds = new Set(validPerms.map((p) => p.id))
+        const toInsert = permIds
+          .filter((pid) => validIds.has(pid))
+          .map((pid) => ({ roleId: row.id, permissionId: pid }))
+        if (toInsert.length > 0) {
+          await tx.insert(rolePermissions).values(toInsert)
+        }
+      }
+
+      await recordAuditTx(tx, tenant.tenantId, user.id, {
+        action: 'role.create',
+        module: 'umas',
+        recordId: row.id,
+        newValues: { name: row.name, description: row.description, permissionIds: body.permissionIds ?? [] },
+      }, auditMeta(c))
+      return row
     })
-    const validIds = new Set(validPerms.map((p) => p.id))
-    const toInsert = permIds
-      .filter((pid) => validIds.has(pid))
-      .map((pid) => ({ roleId: role.id, permissionId: pid }))
-    if (toInsert.length > 0) {
-      await db.insert(rolePermissions).values(toInsert)
+    return c.json({ role }, 201)
+  } catch (e) {
+    if ((e as { httpStatus?: number })?.httpStatus === 409) {
+      return c.json({ error: 'Role name already exists in this tenant' }, 409)
     }
+    if ((e as { code?: string })?.code === '23505') {
+      return c.json({ error: 'Role name already exists in this tenant' }, 409)
+    }
+    throw e
   }
-
-  await recordAudit(c, tenant.tenantId, {
-    action: 'role.create',
-    module: 'umas',
-    recordId: role.id,
-    newValues: { name: role.name, description: role.description, permissionIds: body.permissionIds ?? [] },
-  })
-
-  return c.json({ role }, 201)
 })
 
 rolesRouter.delete('/:id', async (c) => {
@@ -139,31 +166,38 @@ rolesRouter.delete('/:id', async (c) => {
     return c.json({ error: 'Insufficient permissions' }, 403)
   }
 
-  const role = await db.query.roles.findFirst({
-    where: eq(roles.id, id),
-  })
-  if (!role) {
-    return c.json({ error: 'Role not found' }, 404)
+  try {
+    await db.transaction(async (tx) => {
+      const rows = await tx.execute(sql`
+        select id, name, description, is_system from roles
+        where id = ${id} and tenant_id = ${tenant.tenantId} and deleted_at is null
+        for update
+      `)
+      const role = (rows as unknown as Array<Record<string, unknown>>)[0] as Record<string, unknown> | undefined
+      if (!role) throw Object.assign(new Error('Role not found'), { httpStatus: 404 })
+      if (role.is_system === 'true') {
+        throw Object.assign(new Error('Cannot delete system role'), { httpStatus: 400 })
+      }
+
+      await tx.delete(rolePermissions).where(eq(rolePermissions.roleId, id))
+      await tx.delete(userRoles).where(and(eq(userRoles.roleId, id), eq(userRoles.tenantId, tenant.tenantId)))
+      await tx.update(roles)
+        .set({ deletedAt: new Date(), updatedAt: new Date() })
+        .where(eq(roles.id, id))
+
+      await recordAuditTx(tx, tenant.tenantId, user.id, {
+        action: 'role.delete',
+        module: 'umas',
+        recordId: id,
+        oldValues: { name: role.name, description: role.description },
+      }, auditMeta(c))
+    })
+  } catch (e) {
+    const status = (e as { httpStatus?: number })?.httpStatus
+    if (status === 404) return c.json({ error: 'Role not found' }, 404)
+    if (status === 400) return c.json({ error: 'Cannot delete system role' }, 400)
+    throw e
   }
-
-  if (role.tenantId !== tenant.tenantId) {
-    return c.json({ error: 'Role not found' }, 404)
-  }
-
-  if (role.isSystem === 'true') {
-    return c.json({ error: 'Cannot delete system role' }, 400)
-  }
-
-  await db.delete(rolePermissions).where(eq(rolePermissions.roleId, id))
-  await db.delete(userRoles).where(and(eq(userRoles.roleId, id), eq(userRoles.tenantId, tenant.tenantId)))
-  await db.delete(roles).where(eq(roles.id, id))
-
-  await recordAudit(c, tenant.tenantId, {
-    action: 'role.delete',
-    module: 'umas',
-    recordId: id,
-    oldValues: { name: role.name, description: role.description },
-  })
 
   return c.json({ success: true })
 })
@@ -183,45 +217,59 @@ rolesRouter.patch('/:id/permissions', validate(setPermissionsSchema, 'json'), as
     return c.json({ error: 'Insufficient permissions' }, 403)
   }
 
-  const role = await db.query.roles.findFirst({
-    where: and(eq(roles.id, id), eq(roles.tenantId, tenant.tenantId)),
-  })
-  if (!role) {
-    return c.json({ error: 'Role not found' }, 404)
-  }
-
   const body = getValidated<typeof setPermissionsSchema>(c, 'json')!
 
-  const permIds = [...new Set(body.permissionIds)]
-  if (permIds.length > 0) {
-    const valid = await db.query.permissions.findMany({
-      where: (permissions, { inArray }) => inArray(permissions.id, permIds),
-      columns: { id: true },
+  try {
+    await db.transaction(async (tx) => {
+      const rows = await tx.execute(sql`
+        select id from roles
+        where id = ${id} and tenant_id = ${tenant.tenantId} and deleted_at is null
+        for update
+      `)
+      if ((rows as unknown as unknown[]).length === 0) {
+        throw Object.assign(new Error('Role not found'), { httpStatus: 404 })
+      }
+
+      const permIds = [...new Set(body.permissionIds)]
+      if (permIds.length > 0) {
+        const valid = await tx.query.permissions.findMany({
+          where: (permissions, { inArray }) => inArray(permissions.id, permIds),
+          columns: { id: true },
+        })
+        const validIds = new Set(valid.map((p) => p.id))
+        const invalid = permIds.filter((pid) => !validIds.has(pid))
+        if (invalid.length > 0) {
+          throw Object.assign(new Error('Unknown permission ids'), { httpStatus: 400, invalid })
+        }
+      }
+
+      const previousPerms = await tx
+        .select({ permissionId: rolePermissions.permissionId })
+        .from(rolePermissions)
+        .where(eq(rolePermissions.roleId, id))
+
+      await tx.delete(rolePermissions).where(eq(rolePermissions.roleId, id))
+      if (permIds.length > 0) {
+        await tx.insert(rolePermissions).values(permIds.map((permissionId) => ({ roleId: id, permissionId })))
+      }
+      await tx.update(roles).set({ updatedAt: new Date() }).where(eq(roles.id, id))
+
+      await recordAuditTx(tx, tenant.tenantId, user.id, {
+        action: 'role.permissions.update',
+        module: 'umas',
+        recordId: id,
+        oldValues: { permissionIds: previousPerms.map((p) => p.permissionId) },
+        newValues: { permissionIds: permIds },
+      }, auditMeta(c))
     })
-    const validIds = new Set(valid.map((p) => p.id))
-    const invalid = permIds.filter((pid) => !validIds.has(pid))
-    if (invalid.length > 0) {
-      return c.json({ error: 'Unknown permission ids', invalid }, 400)
+  } catch (e) {
+    const status = (e as { httpStatus?: number })?.httpStatus
+    if (status === 404) return c.json({ error: 'Role not found' }, 404)
+    if (status === 400) {
+      return c.json({ error: 'Unknown permission ids', invalid: (e as { invalid?: string[] }).invalid ?? [] }, 400)
     }
+    throw e
   }
-
-  const previousPerms = await db
-    .select({ permissionId: rolePermissions.permissionId })
-    .from(rolePermissions)
-    .where(eq(rolePermissions.roleId, id))
-
-  await db.delete(rolePermissions).where(eq(rolePermissions.roleId, id))
-  if (permIds.length > 0) {
-    await db.insert(rolePermissions).values(permIds.map((permissionId) => ({ roleId: id, permissionId })))
-  }
-
-  await recordAudit(c, tenant.tenantId, {
-    action: 'role.permissions.update',
-    module: 'umas',
-    recordId: id,
-    oldValues: { permissionIds: previousPerms.map((p) => p.permissionId) },
-    newValues: { permissionIds: permIds },
-  })
 
   return c.json({ success: true })
 })
@@ -232,7 +280,7 @@ rolesRouter.get('/:id/members', async (c) => {
   const { id } = c.req.param()
 
   const role = await db.query.roles.findFirst({
-    where: and(eq(roles.id, id), eq(roles.tenantId, tenant.tenantId)),
+    where: and(eq(roles.id, id), eq(roles.tenantId, tenant.tenantId), isNull(roles.deletedAt)),
   })
   if (!role) {
     return c.json({ error: 'Role not found' }, 404)
@@ -262,7 +310,7 @@ rolesRouter.post('/:id/assign', validate(assignRoleSchema, 'json'), async (c) =>
   }
 
   const role = await db.query.roles.findFirst({
-    where: and(eq(roles.id, id), eq(roles.tenantId, tenant.tenantId)),
+    where: and(eq(roles.id, id), eq(roles.tenantId, tenant.tenantId), isNull(roles.deletedAt)),
   })
   if (!role) {
     return c.json({ error: 'Role not found' }, 404)
@@ -276,7 +324,7 @@ rolesRouter.post('/:id/assign', validate(assignRoleSchema, 'json'), async (c) =>
   }
 
   const membership = await db.query.tenantMembers.findFirst({
-    where: and(eq(tenantMembers.userId, body.userId), eq(tenantMembers.tenantId, tenant.tenantId)),
+    where: and(eq(tenantMembers.userId, body.userId), eq(tenantMembers.tenantId, tenant.tenantId), isNull(tenantMembers.deletedAt)),
   })
   if (!membership) {
     return c.json({ error: 'User is not a member of this tenant' }, 400)

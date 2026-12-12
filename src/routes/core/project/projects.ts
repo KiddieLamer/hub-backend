@@ -1,21 +1,56 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { eq, and, isNull, SQL, ilike, count } from 'drizzle-orm'
+import { eq, and, isNull, SQL, ilike, count, sql } from 'drizzle-orm'
 import { db } from '../../../db'
-import { projects, projectMembers, projectMilestones, kanbanColumns, tenants, users } from '../../../db/schema'
+import { projects, projectMembers, projectMilestones, kanbanColumns, tenants, users, tenantMembers, clients } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
 import { parsePagination, paginated } from '../../../lib/pagination'
 import { validate, getValidated } from '../../../middleware/validate'
-import { recordAudit } from '../../../lib/audit'
+import { recordAudit, recordAuditTx } from '../../../lib/audit'
+import { fromCents, toCents } from '../../../lib/money'
 
 type Variables = AuthVariables & TenantVariables
 
 const projectsRouter = new Hono<{ Variables: Variables }>()
 projectsRouter.use('*', authMiddleware)
 projectsRouter.use('*', tenantMiddleware)
+projectsRouter.use('*', async (c, next) => {
+  // Mutasi platform scope ditolak; GET platform tetap memakai branch lama.
+  if (c.get('tenant')?.tenantId === '*' && c.req.method !== 'GET') {
+    return c.json({ error: 'Tenant context required' }, 400)
+  }
+  await next()
+})
 projectsRouter.use('*', requireModuleAccess('projects:read', 'projects:write'))
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+class ProjectError extends Error {
+  status: 404 | 409
+  constructor(status: 404 | 409, message: string) { super(message); this.status = status }
+}
+
+function auditMeta(c: any) {
+  return { ipAddress: c.req.header('x-forwarded-for') || c.req.header('x-real-ip') || null, userAgent: c.req.header('user-agent') || null }
+}
+
+const PROJECT_TRANSITIONS: Record<string, string[]> = {
+  planning: ['active', 'on_hold', 'cancelled'],
+  active: ['on_hold', 'completed', 'cancelled'],
+  on_hold: ['active', 'cancelled'],
+  completed: [],
+  cancelled: [],
+}
+
+async function assertTenantMember(tx: Tx, tenantId: string, userId: string) {
+  const m = await tx.query.tenantMembers.findFirst({
+    where: and(eq(tenantMembers.tenantId, tenantId), eq(tenantMembers.userId, userId)),
+    columns: { userId: true },
+  })
+  if (!m) throw new ProjectError(404, 'User not found in this tenant')
+}
 
 const createProjectSchema = z.object({
   projectCode: z.string().min(1).max(100),
@@ -169,121 +204,156 @@ projectsRouter.post('/', validate(createProjectSchema, 'json'), async (c) => {
   const authUser = c.get('user')
   const body = getValidated<typeof createProjectSchema>(c, 'json')!
 
-  // Platform view tidak punya tenant context — create wajib dalam tenant.
   if (tenant.tenantId === '*') {
     return c.json({ error: 'Pilih company terlebih dahulu untuk membuat project' }, 400)
   }
 
-  // project_code unik GLOBAL di level DB — tangkap duplikat dengan 409 rapi
-  // alih-alih membiarkan unique violation jadi 500.
-  const codeTaken = await db.query.projects.findFirst({
-    where: eq(projects.projectCode, body.projectCode),
-    columns: { id: true },
-  })
-  if (codeTaken) {
-    return c.json({ error: 'Project code already taken' }, 409)
+  try {
+    const project = await db.transaction(async (tx) => {
+      await assertTenantMember(tx, tenant.tenantId, body.projectManagerId)
+      if (body.clientId) {
+        const client = await tx.query.clients.findFirst({
+          where: and(eq(clients.id, body.clientId), eq(clients.tenantId, tenant.tenantId), isNull(clients.deletedAt)),
+          columns: { id: true },
+        })
+        if (!client) throw new ProjectError(404, 'Client not found in this tenant')
+      }
+
+      const [row] = await tx.insert(projects).values({
+        ...body,
+        tenantId: tenant.tenantId,
+        createdBy: authUser.id,
+        budget: fromCents(toCents(String(body.budget))),
+      }).returning()
+
+      await tx.insert(projectMembers).values({
+        tenantId: tenant.tenantId,
+        projectId: row.id,
+        userId: body.projectManagerId,
+        roleInProject: 'lead',
+      })
+
+      const defaultColumns = ['Backlog', 'To Do', 'In Progress', 'Code Review', 'Done']
+      await tx.insert(kanbanColumns).values(
+        defaultColumns.map((name, index) => ({
+          tenantId: tenant.tenantId,
+          projectId: row.id,
+          name,
+          position: index,
+        }))
+      )
+
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'project.create', module: 'projects', recordId: row.id,
+        newValues: { name: row.name, projectCode: row.projectCode, status: row.status },
+      }, auditMeta(c))
+      return row
+    })
+    return c.json({ project }, 201)
+  } catch (e) {
+    if (e instanceof ProjectError) return c.json({ error: e.message }, e.status)
+    if ((e as { code?: string })?.code === '23505') {
+      return c.json({ error: 'Project code already taken' }, 409)
+    }
+    throw e
   }
-
-  const [project] = await db.insert(projects).values({
-    ...body,
-    tenantId: tenant.tenantId,
-    createdBy: authUser.id,
-    budget: String(body.budget),
-  }).returning()
-
-  // Add PM as member
-  await db.insert(projectMembers).values({
-    projectId: project.id,
-    userId: body.projectManagerId,
-    roleInProject: 'lead',
-  })
-
-  // Create default kanban columns
-  const defaultColumns = ['Backlog', 'To Do', 'In Progress', 'Code Review', 'Done']
-  await db.insert(kanbanColumns).values(
-    defaultColumns.map((name, index) => ({
-      projectId: project.id,
-      name,
-      position: index,
-    }))
-  )
-
-  await recordAudit(c, tenant.tenantId, {
-    action: 'project.create',
-    module: 'projects',
-    recordId: project.id,
-    newValues: { name: project.name, projectCode: project.projectCode, status: project.status },
-  })
-
-  return c.json({ project }, 201)
 })
 
-// Update project
 projectsRouter.patch('/:id', validate(updateProjectSchema, 'json'), async (c) => {
   const tenant = c.get('tenant')
+  const authUser = c.get('user')
   const { id } = c.req.param()
   const body = getValidated<typeof updateProjectSchema>(c, 'json')!
-  const platformScope = isPlatformScope(c)
 
-  const existing = await db.query.projects.findFirst({
-    where: platformScope
-      ? and(eq(projects.id, id), isNull(projects.deletedAt))
-      : and(eq(projects.id, id), eq(projects.tenantId, tenant.tenantId), isNull(projects.deletedAt)),
-  })
-  if (!existing) return c.json({ error: 'Project not found' }, 404)
+  try {
+    const updated = await db.transaction(async (tx) => {
+      const rows = await tx.execute(sql`
+        select id, name, status, budget from projects
+        where id = ${id} and tenant_id = ${tenant.tenantId} and deleted_at is null
+        for update
+      `)
+      const existing = (rows as unknown as Array<Record<string, unknown>>)[0] as
+        | { id: string; name: string; status: string; budget: string }
+        | undefined
+      if (!existing) throw new ProjectError(404, 'Project not found')
 
-  const [updated] = await db
-    .update(projects)
-    .set({
-      ...body,
-      budget: body.budget ? String(body.budget) : undefined,
-      updatedAt: new Date(),
+      if (body.status && body.status !== existing.status) {
+        if (!(PROJECT_TRANSITIONS[existing.status] ?? []).includes(body.status)) {
+          throw new ProjectError(409, `Transisi status ${existing.status} ke ${body.status} tidak diizinkan`)
+        }
+      }
+      if (body.clientId) {
+        const client = await tx.query.clients.findFirst({
+          where: and(eq(clients.id, body.clientId), eq(clients.tenantId, tenant.tenantId), isNull(clients.deletedAt)),
+          columns: { id: true },
+        })
+        if (!client) throw new ProjectError(404, 'Client not found in this tenant')
+      }
+      if (body.projectManagerId) await assertTenantMember(tx, tenant.tenantId, body.projectManagerId)
+
+      const [out] = await tx.update(projects)
+        .set({
+          ...body,
+          budget: body.budget !== undefined ? fromCents(toCents(String(body.budget))) : undefined,
+          updatedAt: new Date(),
+        })
+        .where(eq(projects.id, id))
+        .returning()
+
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'project.update', module: 'projects', recordId: id,
+        oldValues: { name: existing.name, status: existing.status, budget: existing.budget },
+        newValues: { name: out.name, status: out.status, budget: out.budget },
+      }, auditMeta(c))
+      return out
     })
-    .where(platformScope
-      ? eq(projects.id, id)
-      : and(eq(projects.id, id), eq(projects.tenantId, tenant.tenantId)))
-    .returning()
-
-  // Audit butuh tenant nyata (FK) — lewati pada platform scope.
-  if (!platformScope) await recordAudit(c, tenant.tenantId, {
-    action: 'project.update',
-    module: 'projects',
-    recordId: id,
-    oldValues: { name: existing.name, status: existing.status, budget: existing.budget },
-    newValues: { name: updated.name, status: updated.status, budget: updated.budget },
-  })
-
-  return c.json({ project: updated })
+    return c.json({ project: updated })
+  } catch (e) {
+    if (e instanceof ProjectError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
 })
 
-// Add member
 projectsRouter.post('/:id/members', validate(addMemberSchema, 'json'), async (c) => {
   const tenant = c.get('tenant')
+  const authUser = c.get('user')
   const { id } = c.req.param()
   const body = getValidated<typeof addMemberSchema>(c, 'json')!
 
-  // Verify project belongs to tenant (platform scope hub-admin: bebas tenant)
-  const project = await db.query.projects.findFirst({
-    where: isPlatformScope(c)
-      ? and(eq(projects.id, id), isNull(projects.deletedAt))
-      : and(eq(projects.id, id), eq(projects.tenantId, tenant.tenantId)),
-  })
-  if (!project) return c.json({ error: 'Project not found' }, 404)
+  try {
+    const member = await db.transaction(async (tx) => {
+      const rows = await tx.execute(sql`
+        select id from projects
+        where id = ${id} and tenant_id = ${tenant.tenantId} and deleted_at is null
+        for update
+      `)
+      if ((rows as unknown as unknown[]).length === 0) throw new ProjectError(404, 'Project not found')
+      await assertTenantMember(tx, tenant.tenantId, body.userId)
 
-  // User wajib ada — tanpa ini insert project_members dengan uuid sembarang
-  // menabrak FK (500) alih-alih 404 rapi.
-  const user = await db.query.users.findFirst({
-    where: eq(users.id, body.userId),
-    columns: { id: true },
-  })
-  if (!user) return c.json({ error: 'User not found' }, 404)
+      const existing = await tx.select({ id: projectMembers.id }).from(projectMembers).where(and(
+        eq(projectMembers.projectId, id),
+        eq(projectMembers.userId, body.userId),
+        eq(projectMembers.tenantId, tenant.tenantId),
+        isNull(projectMembers.deletedAt),
+      )).limit(1)
+      if (existing.length > 0) throw new ProjectError(409, 'User sudah menjadi member project ini')
 
-  const [member] = await db.insert(projectMembers).values({
-    projectId: id,
-    ...body,
-  }).returning()
-
-  return c.json({ member }, 201)
+      const [row] = await tx.insert(projectMembers).values({
+        tenantId: tenant.tenantId,
+        projectId: id,
+        ...body,
+      }).returning()
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'project.member_add', module: 'projects', recordId: id,
+        newValues: { userId: body.userId, roleInProject: body.roleInProject },
+      }, auditMeta(c))
+      return row
+    })
+    return c.json({ member }, 201)
+  } catch (e) {
+    if (e instanceof ProjectError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
 })
 
 // Remove member
@@ -294,13 +364,13 @@ projectsRouter.delete('/:id/members/:userId', async (c) => {
   const project = await db.query.projects.findFirst({
     where: isPlatformScope(c)
       ? and(eq(projects.id, id), isNull(projects.deletedAt))
-      : and(eq(projects.id, id), eq(projects.tenantId, tenant.tenantId)),
+      : and(eq(projects.id, id), eq(projects.tenantId, tenant.tenantId), isNull(projects.deletedAt)),
   })
   if (!project) return c.json({ error: 'Project not found' }, 404)
 
-  await db.delete(projectMembers).where(
-    and(eq(projectMembers.projectId, id), eq(projectMembers.userId, userId))
-  )
+  await db.update(projectMembers)
+    .set({ deletedAt: new Date() })
+    .where(and(eq(projectMembers.projectId, id), eq(projectMembers.userId, userId), eq(projectMembers.tenantId, tenant.tenantId), isNull(projectMembers.deletedAt)))
 
   return c.json({ message: 'Member removed' })
 })
@@ -314,11 +384,12 @@ projectsRouter.post('/:id/milestones', validate(createMilestoneSchema, 'json'), 
   const project = await db.query.projects.findFirst({
     where: isPlatformScope(c)
       ? and(eq(projects.id, id), isNull(projects.deletedAt))
-      : and(eq(projects.id, id), eq(projects.tenantId, tenant.tenantId)),
+      : and(eq(projects.id, id), eq(projects.tenantId, tenant.tenantId), isNull(projects.deletedAt)),
   })
   if (!project) return c.json({ error: 'Project not found' }, 404)
 
   const [milestone] = await db.insert(projectMilestones).values({
+    tenantId: tenant.tenantId,
     projectId: id,
     ...body,
     dueDate: body.dueDate || null,
@@ -336,16 +407,55 @@ projectsRouter.post('/:id/columns', validate(createColumnSchema, 'json'), async 
   const project = await db.query.projects.findFirst({
     where: isPlatformScope(c)
       ? and(eq(projects.id, id), isNull(projects.deletedAt))
-      : and(eq(projects.id, id), eq(projects.tenantId, tenant.tenantId)),
+      : and(eq(projects.id, id), eq(projects.tenantId, tenant.tenantId), isNull(projects.deletedAt)),
   })
   if (!project) return c.json({ error: 'Project not found' }, 404)
 
   const [column] = await db.insert(kanbanColumns).values({
+    tenantId: tenant.tenantId,
     projectId: id,
     ...body,
   }).returning()
 
   return c.json({ column }, 201)
+})
+
+// Update milestone status (open -> done saja)
+const milestoneStatusSchema = z.object({ status: z.enum(['open', 'done']) })
+
+projectsRouter.patch('/:id/milestones/:mid/status', validate(milestoneStatusSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id, mid } = c.req.param()
+  const body = getValidated<typeof milestoneStatusSchema>(c, 'json')!
+
+  try {
+    const updated = await db.transaction(async (tx) => {
+      const rows = await tx.execute(sql`
+        select id, status from project_milestones
+        where id = ${mid} and project_id = ${id} and tenant_id = ${tenant.tenantId} and deleted_at is null
+        for update
+      `)
+      const row = (rows as unknown as Array<Record<string, unknown>>)[0] as { id: string; status: string } | undefined
+      if (!row) throw new ProjectError(404, 'Milestone not found')
+      if (row.status !== 'open' || body.status !== 'done') {
+        throw new ProjectError(409, `Transisi milestone ${row.status} ke ${body.status} tidak diizinkan`)
+      }
+      const [out] = await tx.update(projectMilestones)
+        .set({ status: 'done', updatedAt: new Date() })
+        .where(eq(projectMilestones.id, mid))
+        .returning()
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'project.milestone_done', module: 'projects', recordId: mid,
+        oldValues: { status: row.status }, newValues: { status: 'done', projectId: id },
+      }, auditMeta(c))
+      return out
+    })
+    return c.json({ milestone: updated })
+  } catch (e) {
+    if (e instanceof ProjectError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
 })
 
 // Delete project (soft delete)

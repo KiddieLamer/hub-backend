@@ -10,6 +10,7 @@ export const shifts = pgTable('shifts', {
   lateGracePeriodMins: integer('late_grace_period_mins').default(15).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  deletedAt: timestamp('deleted_at'),
 })
 
 export type Shift = typeof shifts.$inferSelect

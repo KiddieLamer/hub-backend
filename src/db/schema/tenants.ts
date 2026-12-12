@@ -33,6 +33,9 @@ export const tenants = pgTable('tenants', {
   bankName: varchar('bank_name', { length: 100 }),
   bankAccountNumber: varchar('bank_account_number', { length: 50 }),
 
+  // 3c. Awal tahun fiskal (P2-reporting): bulan 1–12, default Januari (kalender).
+  fiscalYearStartMonth: integer('fiscal_year_start_month').default(1).notNull(),
+
   // 3a. Akun sosial media perusahaan (URL profil).
   tiktokUrl: text('tiktok_url'),
   instagramUrl: text('instagram_url'),

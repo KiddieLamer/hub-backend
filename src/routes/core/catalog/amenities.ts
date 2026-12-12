@@ -7,6 +7,7 @@ import seed from '../../../data/amenities.json'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
+import { platformScopeGuard } from '../../../lib/platform-scope'
 import { validate, getValidated } from '../../../middleware/validate'
 
 type Variables = AuthVariables & TenantVariables
@@ -14,6 +15,7 @@ type Variables = AuthVariables & TenantVariables
 const amenitiesRouter = new Hono<{ Variables: Variables }>()
 amenitiesRouter.use('*', authMiddleware)
 amenitiesRouter.use('*', tenantMiddleware)
+amenitiesRouter.use('*', platformScopeGuard('/api/catalog/amenities', (c) => c.json({ amenities: [], total: 0 })))
 amenitiesRouter.use('*', requireModuleAccess('catalog:read', 'catalog:write'))
 
 const amenitySchema = z.object({

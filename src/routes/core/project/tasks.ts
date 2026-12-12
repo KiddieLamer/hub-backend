@@ -1,20 +1,43 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { eq, and, inArray, isNull, SQL, count } from 'drizzle-orm'
+import { eq, and, inArray, isNull, sql, SQL, count } from 'drizzle-orm'
 import { db } from '../../../db'
-import { tasks, taskAssignees, taskComments, taskTagMappings, projects, kanbanColumns, projectMilestones } from '../../../db/schema'
+import { tasks, taskAssignees, taskComments, taskTagMappings, taskTags, projects, kanbanColumns, projectMilestones, tenantMembers } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
 import { parsePagination, paginated } from '../../../lib/pagination'
 import { validate, getValidated } from '../../../middleware/validate'
-import { recordAudit } from '../../../lib/audit'
+import { recordAudit, recordAuditTx } from '../../../lib/audit'
+import { fromCents, toCents } from '../../../lib/money'
 
 type Variables = AuthVariables & TenantVariables
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+class TaskError extends Error {
+  status: 400 | 404 | 409
+  constructor(status: 400 | 404 | 409, message: string) { super(message); this.status = status }
+}
+
+function auditMeta(c: any) {
+  return { ipAddress: c.req.header('x-forwarded-for') || c.req.header('x-real-ip') || null, userAgent: c.req.header('user-agent') || null }
+}
+
+function quantizeHours(v: number | undefined): string | undefined {
+  return v === undefined ? undefined : fromCents(toCents(String(v)))
+}
 
 const tasksRouter = new Hono<{ Variables: Variables }>()
 tasksRouter.use('*', authMiddleware)
 tasksRouter.use('*', tenantMiddleware)
+tasksRouter.use('*', async (c, next) => {
+  // Mutasi platform scope ditolak; GET platform tetap memakai branch subquery lama.
+  if (c.get('tenant')?.tenantId === '*' && c.req.method !== 'GET') {
+    return c.json({ error: 'Tenant context required' }, 400)
+  }
+  await next()
+})
 tasksRouter.use('*', requireModuleAccess('projects:read', 'projects:write'))
 
 const createTaskSchema = z.object({
@@ -90,7 +113,7 @@ tasksRouter.get('/', async (c) => {
   // scope). Dulu branch platform memakai [isNull(tasks.deletedAt)] saja →
   // task "hantu" dari project yang sudah diarsipkan/dihapus ikut terhitung
   // di metrics (Still Running 6 padahal task valid 2).
-  const conditions: SQL[] = [inArray(tasks.projectId, tenantProjectIds)]
+  const conditions: SQL[] = [inArray(tasks.projectId, tenantProjectIds), isNull(tasks.deletedAt)]
 
   if (projectId) conditions.push(eq(tasks.projectId, projectId))
   if (columnId) conditions.push(eq(tasks.columnId, columnId))
@@ -155,22 +178,22 @@ tasksRouter.get('/:id', async (c) => {
       : and(eq(projects.tenantId, tenant.tenantId), isNull(projects.deletedAt)))
 
   const task = await db.query.tasks.findFirst({
-    where: and(eq(tasks.id, id), inArray(tasks.projectId, tenantProjectIds)),
+    where: and(eq(tasks.id, id), inArray(tasks.projectId, tenantProjectIds), isNull(tasks.deletedAt)),
   })
 
   if (!task) return c.json({ error: 'Task not found' }, 404)
 
   const assignees = await db.query.taskAssignees.findMany({
-    where: eq(taskAssignees.taskId, id),
+    where: and(eq(taskAssignees.taskId, id), eq(taskAssignees.tenantId, task.tenantId)),
   })
 
   const comments = await db.query.taskComments.findMany({
-    where: eq(taskComments.taskId, id),
+    where: and(eq(taskComments.taskId, id), eq(taskComments.tenantId, task.tenantId), isNull(taskComments.deletedAt)),
     orderBy: (fields, { desc }) => [desc(fields.createdAt)],
   })
 
   const tagMappings = await db.query.taskTagMappings.findMany({
-    where: eq(taskTagMappings.taskId, id),
+    where: and(eq(taskTagMappings.taskId, id), eq(taskTagMappings.tenantId, task.tenantId)),
   })
 
   return c.json({ task: { ...task, assignees, comments, tagIds: tagMappings.map((m) => m.tagId) } })
@@ -207,103 +230,144 @@ tasksRouter.post('/', validate(createTaskSchema, 'json'), async (c) => {
   })
   if (!columnAllowed) return c.json({ error: 'Column not found' }, 404)
 
-  const [task] = await db.insert(tasks).values({
-    ...body,
-    createdBy: authUser.id,
-    dueDate: body.dueDate ? new Date(body.dueDate) : null,
-    estimatedHours: body.estimatedHours ? String(body.estimatedHours) : null,
-  }).returning()
+  try {
+    const task = await db.transaction(async (tx) => {
+      if (body.assignedTo) {
+        const member = await tx.query.tenantMembers.findFirst({
+          where: and(eq(tenantMembers.tenantId, tenant.tenantId), eq(tenantMembers.userId, body.assignedTo)),
+          columns: { userId: true },
+        })
+        if (!member) throw new TaskError(404, 'Assignee user not found in this tenant')
+      }
+      if (body.milestoneId) {
+        const milestone = await tx.query.projectMilestones.findFirst({
+          where: and(
+            eq(projectMilestones.id, body.milestoneId),
+            eq(projectMilestones.projectId, body.projectId),
+            eq(projectMilestones.tenantId, tenant.tenantId),
+            isNull(projectMilestones.deletedAt),
+          ),
+          columns: { id: true },
+        })
+        if (!milestone) throw new TaskError(404, 'Milestone not found')
+      }
 
-  if (body.assignedTo) {
-    await db.insert(taskAssignees).values({
-      taskId: task.id,
-      userId: body.assignedTo,
+      const [row] = await tx.insert(tasks).values({
+        ...body,
+        tenantId: tenant.tenantId,
+        createdBy: authUser.id,
+        dueDate: body.dueDate ? new Date(body.dueDate) : null,
+        estimatedHours: quantizeHours(body.estimatedHours) ?? null,
+      }).returning()
+
+      if (body.assignedTo) {
+        await tx.insert(taskAssignees).values({
+          tenantId: tenant.tenantId,
+          taskId: row.id,
+          userId: body.assignedTo,
+        })
+      }
+
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'task.create', module: 'projects', recordId: row.id,
+        newValues: { title: row.title, projectId: row.projectId, priority: row.priority, taskType: row.taskType },
+      }, auditMeta(c))
+      return row
     })
+    return c.json({ task }, 201)
+  } catch (e) {
+    if (e instanceof TaskError) return c.json({ error: e.message }, e.status)
+    throw e
   }
-
-  // Audit butuh tenant nyata (FK) — lewati pada platform scope.
-  if (tenant.tenantId !== '*') await recordAudit(c, tenant.tenantId, {
-    action: 'task.create',
-    module: 'projects',
-    recordId: task.id,
-    newValues: { title: task.title, projectId: task.projectId, priority: task.priority, taskType: task.taskType },
-  })
-
-  return c.json({ task }, 201)
 })
 
 tasksRouter.patch('/:id', validate(updateTaskSchema, 'json'), async (c) => {
   const tenant = c.get('tenant')
+  const authUser = c.get('user')
   const { id } = c.req.param()
   const body = getValidated<typeof updateTaskSchema>(c, 'json')!
 
-  // Isolasi via project + soft delete: task dari project yang sudah
-  // dihapus tidak ikut tampil/mutasi. Platform scope (hub-admin): semua
-  // project aktif tenant manapun.
-  const tenantProjectIds = db
-    .select({ id: projects.id })
-    .from(projects)
-    .where(isPlatformScope(c)
-      ? isNull(projects.deletedAt)
-      : and(eq(projects.tenantId, tenant.tenantId), isNull(projects.deletedAt)))
+  try {
+    const updated = await db.transaction(async (tx) => {
+      const rows = await tx.execute(sql`
+        select id, project_id, column_id, task_type, channels, channel_links from tasks
+        where id = ${id} and tenant_id = ${tenant.tenantId} and deleted_at is null
+        for update
+      `)
+      const current = (rows as unknown as Array<Record<string, unknown>>)[0] as Record<string, unknown> | undefined
+      if (!current) throw new TaskError(404, 'Task not found')
+      const currentProjectId = String(current.project_id)
+      const targetProjectId = body.projectId ?? currentProjectId
 
-  const current = await db.query.tasks.findFirst({
-    where: and(eq(tasks.id, id), inArray(tasks.projectId, tenantProjectIds)),
-  })
-  if (!current) return c.json({ error: 'Task not found' }, 404)
+      if (body.projectId && body.projectId !== currentProjectId) {
+        const target = await tx.query.projects.findFirst({
+          where: and(eq(projects.id, body.projectId), eq(projects.tenantId, tenant.tenantId), isNull(projects.deletedAt)),
+          columns: { id: true },
+        })
+        if (!target) throw new TaskError(404, 'Project not found')
+      }
 
-  // ANTI RE-PARENT LINTAS TENANT: projectId baru wajib milik tenant yang
-  // sama. Tanpa guard ini task bisa "dipindahkan" ke project tenant lain
-  // hanya dengan mengirim uuid project tersebut (FK lolos karena project
-  // memang ada) — lubang isolasi.
-  if (body.projectId && body.projectId !== current.projectId) {
-    const targetAllowed = await db.query.projects.findFirst({
-      where: and(eq(projects.id, body.projectId), inArray(projects.id, tenantProjectIds)),
+      let targetColumnName: string | null = null
+      const effectiveColumnId = body.columnId ?? String(current.column_id)
+      {
+        const col = await tx.query.kanbanColumns.findFirst({
+          where: and(
+            eq(kanbanColumns.id, effectiveColumnId),
+            eq(kanbanColumns.projectId, targetProjectId),
+            eq(kanbanColumns.tenantId, tenant.tenantId),
+            isNull(kanbanColumns.deletedAt),
+          ),
+        })
+        if (!col) throw new TaskError(404, 'Column not found')
+        targetColumnName = col.name
+      }
+
+      if (body.milestoneId) {
+        const milestone = await tx.query.projectMilestones.findFirst({
+          where: and(
+            eq(projectMilestones.id, body.milestoneId),
+            eq(projectMilestones.projectId, targetProjectId),
+            eq(projectMilestones.tenantId, tenant.tenantId),
+            isNull(projectMilestones.deletedAt),
+          ),
+          columns: { id: true },
+        })
+        if (!milestone) throw new TaskError(404, 'Milestone not found')
+      }
+
+      // SOCIAL MEDIA GATE (sama dengan /move): PATCH tidak boleh mem-bypass.
+      if (targetColumnName?.toLowerCase() === 'done' && String(current.task_type) === 'social_media') {
+        const channels = (body.channels ?? current.channels ?? []) as string[]
+        const links = (body.channelLinks ?? current.channel_links ?? {}) as Record<string, string>
+        if (channels.length === 0) {
+          throw new TaskError(400, 'Task social media belum punya channel — edit task & centang channel dulu')
+        }
+        const missing = channels.filter((ch) => !(links[ch] ?? '').trim())
+        if (missing.length > 0) {
+          throw new TaskError(400, `Lengkapi link konten untuk: ${missing.join(', ')}`)
+        }
+      }
+
+      const [out] = await tx.update(tasks)
+        .set({
+          ...body,
+          dueDate: body.dueDate ? new Date(body.dueDate) : undefined,
+          estimatedHours: quantizeHours(body.estimatedHours),
+          updatedAt: new Date(),
+        })
+        .where(eq(tasks.id, id))
+        .returning()
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'task.update', module: 'projects', recordId: id,
+        newValues: { title: out.title, columnId: out.columnId, projectId: out.projectId },
+      }, auditMeta(c))
+      return out
     })
-    if (!targetAllowed) return c.json({ error: 'Project not found' }, 404)
-    // Kolom target wajib milik project tujuan.
-    if (body.columnId) {
-      const colAllowed = await db.query.kanbanColumns.findFirst({
-        where: and(eq(kanbanColumns.id, body.columnId), eq(kanbanColumns.projectId, body.projectId)),
-      })
-      if (!colAllowed) return c.json({ error: 'Column not found' }, 404)
-    }
+    return c.json({ task: updated })
+  } catch (e) {
+    if (e instanceof TaskError) return c.json({ error: e.message }, e.status)
+    throw e
   }
-
-  if (body.columnId && !body.projectId) {
-    const colAllowed = await db.query.kanbanColumns.findFirst({
-      where: and(
-        eq(kanbanColumns.id, body.columnId),
-        eq(kanbanColumns.projectId, current.projectId),
-      ),
-    })
-    if (!colAllowed) return c.json({ error: 'Column not found' }, 404)
-  }
-
-  if (body.milestoneId) {
-    const milestoneAllowed = await db.query.projectMilestones.findFirst({
-      where: and(
-        eq(projectMilestones.id, body.milestoneId),
-        eq(projectMilestones.projectId, body.projectId ?? current.projectId),
-      ),
-    })
-    if (!milestoneAllowed) return c.json({ error: 'Milestone not found' }, 404)
-  }
-
-  const [updated] = await db
-    .update(tasks)
-    .set({
-      ...body,
-      dueDate: body.dueDate ? new Date(body.dueDate) : undefined,
-      estimatedHours: body.estimatedHours ? String(body.estimatedHours) : undefined,
-      updatedAt: new Date(),
-    })
-    .where(and(eq(tasks.id, id), inArray(tasks.projectId, tenantProjectIds)))
-    .returning()
-
-  if (!updated) return c.json({ error: 'Task not found' }, 404)
-
-  return c.json({ task: updated })
 })
 
 // Resolve short/share link sosmed (vt.tiktok.com dll) → URL final yang
@@ -311,61 +375,59 @@ tasksRouter.patch('/:id', validate(updateTaskSchema, 'json'), async (c) => {
 // Host dibatasi ke domain sosmed (anti open-proxy/SSRF).
 tasksRouter.post('/:id/move', validate(moveTaskSchema, 'json'), async (c) => {
   const tenant = c.get('tenant')
+  const authUser = c.get('user')
   const { id } = c.req.param()
   const body = getValidated<typeof moveTaskSchema>(c, 'json')!
 
-  // Isolasi via project + soft delete: task dari project yang sudah
-  // dihapus tidak ikut tampil/mutasi. Platform scope (hub-admin): semua
-  // project aktif tenant manapun.
-  const tenantProjectIds = db
-    .select({ id: projects.id })
-    .from(projects)
-    .where(isPlatformScope(c)
-      ? isNull(projects.deletedAt)
-      : and(eq(projects.tenantId, tenant.tenantId), isNull(projects.deletedAt)))
+  try {
+    const updated = await db.transaction(async (tx) => {
+      const rows = await tx.execute(sql`
+        select id, project_id, task_type, channels, channel_links from tasks
+        where id = ${id} and tenant_id = ${tenant.tenantId} and deleted_at is null
+        for update
+      `)
+      const current = (rows as unknown as Array<Record<string, unknown>>)[0] as Record<string, unknown> | undefined
+      if (!current) throw new TaskError(404, 'Task not found')
 
-  const current = await db.query.tasks.findFirst({
-    where: and(eq(tasks.id, id), inArray(tasks.projectId, tenantProjectIds)),
-  })
-  if (!current) return c.json({ error: 'Task not found' }, 404)
+      const col = await tx.query.kanbanColumns.findFirst({
+        where: and(
+          eq(kanbanColumns.id, body.columnId),
+          eq(kanbanColumns.projectId, String(current.project_id)),
+          eq(kanbanColumns.tenantId, tenant.tenantId),
+          isNull(kanbanColumns.deletedAt),
+        ),
+      })
+      if (!col) throw new TaskError(404, 'Column not found')
 
-  // Kolom tujuan wajib milik project yang sama dengan task.
-  const colAllowed = await db.query.kanbanColumns.findFirst({
-    where: and(
-      eq(kanbanColumns.id, body.columnId),
-      eq(kanbanColumns.projectId, current.projectId),
-    ),
-  })
-  if (!colAllowed) return c.json({ error: 'Column not found' }, 404)
+      // SOCIAL MEDIA GATE: task social_media hanya boleh masuk kolom Done jika
+      // sudah punya channel dan SEMUA channel terlink kontennya.
+      if (col.name.toLowerCase() === 'done' && String(current.task_type) === 'social_media') {
+        const channels = (current.channels ?? []) as string[]
+        const links = (current.channel_links ?? {}) as Record<string, string>
+        if (channels.length === 0) {
+          throw new TaskError(400, 'Task social media belum punya channel — edit task & centang channel dulu')
+        }
+        const missing = channels.filter((ch) => !(links[ch] ?? '').trim())
+        if (missing.length > 0) {
+          throw new TaskError(400, `Lengkapi link konten untuk: ${missing.join(', ')}`)
+        }
+      }
 
-  // SOCIAL MEDIA GATE: task social_media hanya boleh masuk kolom Done jika
-  // sudah punya channel dan SEMUA channel terlink kontennya. Set/unset done
-  // tetap lewat kanban Projects (geser kolom) — queue Social cuma indikator.
-  if (colAllowed.name.toLowerCase() === 'done' && current.taskType === 'social_media') {
-    const channels = (current.channels ?? []) as string[]
-    const links = (current.channelLinks ?? {}) as Record<string, string>
-    if (channels.length === 0) {
-      return c.json({ error: 'Task social media belum punya channel — edit task & centang channel dulu' }, 400)
-    }
-    const missing = channels.filter((ch) => !(links[ch] ?? '').trim())
-    if (missing.length > 0) {
-      return c.json({ error: `Lengkapi link konten untuk: ${missing.join(', ')}` }, 400)
-    }
-  }
-
-  const [updated] = await db
-    .update(tasks)
-    .set({
-      columnId: body.columnId,
-      position: body.position,
-      updatedAt: new Date(),
+      const [out] = await tx.update(tasks)
+        .set({ columnId: body.columnId, position: body.position, updatedAt: new Date() })
+        .where(eq(tasks.id, id))
+        .returning()
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'task.move', module: 'projects', recordId: id,
+        newValues: { columnId: body.columnId, position: body.position },
+      }, auditMeta(c))
+      return out
     })
-    .where(and(eq(tasks.id, id), inArray(tasks.projectId, tenantProjectIds)))
-    .returning()
-
-  if (!updated) return c.json({ error: 'Task not found' }, 404)
-
-  return c.json({ task: updated })
+    return c.json({ task: updated })
+  } catch (e) {
+    if (e instanceof TaskError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
 })
 
 tasksRouter.post('/:id/assignees', validate(assigneeSchema, 'json'), async (c) => {
@@ -373,28 +435,36 @@ tasksRouter.post('/:id/assignees', validate(assigneeSchema, 'json'), async (c) =
   const { id } = c.req.param()
   const { userId } = getValidated<typeof assigneeSchema>(c, 'json')!
 
-  // Isolasi via project + soft delete: task dari project yang sudah
-  // dihapus tidak ikut tampil/mutasi. Platform scope (hub-admin): semua
-  // project aktif tenant manapun.
-  const tenantProjectIds = db
-    .select({ id: projects.id })
-    .from(projects)
-    .where(isPlatformScope(c)
-      ? isNull(projects.deletedAt)
-      : and(eq(projects.tenantId, tenant.tenantId), isNull(projects.deletedAt)))
+  try {
+    const assignee = await db.transaction(async (tx) => {
+      const rows = await tx.execute(sql`
+        select id from tasks
+        where id = ${id} and tenant_id = ${tenant.tenantId} and deleted_at is null
+        for update
+      `)
+      if ((rows as unknown as unknown[]).length === 0) throw new TaskError(404, 'Task not found')
 
-  const task = await db.query.tasks.findFirst({
-    where: and(eq(tasks.id, id), inArray(tasks.projectId, tenantProjectIds)),
-  })
+      const member = await tx.query.tenantMembers.findFirst({
+        where: and(eq(tenantMembers.tenantId, tenant.tenantId), eq(tenantMembers.userId, userId)),
+        columns: { userId: true },
+      })
+      if (!member) throw new TaskError(404, 'Assignee user not found in this tenant')
 
-  if (!task) return c.json({ error: 'Task not found' }, 404)
-
-  const [assignee] = await db.insert(taskAssignees).values({
-    taskId: id,
-    userId,
-  }).returning()
-
-  return c.json({ assignee }, 201)
+      const [row] = await tx.insert(taskAssignees).values({
+        tenantId: tenant.tenantId,
+        taskId: id,
+        userId,
+      }).returning()
+      return row
+    })
+    return c.json({ assignee }, 201)
+  } catch (e) {
+    if (e instanceof TaskError) return c.json({ error: e.message }, e.status)
+    if ((e as { code?: string })?.code === '23505') {
+      return c.json({ error: 'User sudah menjadi assignee task ini' }, 409)
+    }
+    throw e
+  }
 })
 
 tasksRouter.delete('/:id/assignees/:userId', async (c) => {
@@ -418,7 +488,7 @@ tasksRouter.delete('/:id/assignees/:userId', async (c) => {
   if (!task) return c.json({ error: 'Task not found' }, 404)
 
   await db.delete(taskAssignees).where(
-    and(eq(taskAssignees.taskId, id), eq(taskAssignees.userId, userId))
+    and(eq(taskAssignees.taskId, id), eq(taskAssignees.userId, userId), eq(taskAssignees.tenantId, tenant.tenantId))
   )
 
   return c.json({ message: 'Assignee removed' })
@@ -447,6 +517,7 @@ tasksRouter.post('/:id/comments', validate(commentSchema, 'json'), async (c) => 
   if (!task) return c.json({ error: 'Task not found' }, 404)
 
   const [comment] = await db.insert(taskComments).values({
+    tenantId: tenant.tenantId,
     taskId: id,
     userId: authUser.id,
     ...body,
@@ -479,8 +550,9 @@ tasksRouter.delete('/:id/comments/:commentId', async (c) => {
   // comment belonging to a task in another tenant can't be deleted by guessing
   // its UUID (IDOR on child table via path param).
   const [deleted] = await db
-    .delete(taskComments)
-    .where(and(eq(taskComments.id, commentId), eq(taskComments.taskId, id)))
+    .update(taskComments)
+    .set({ deletedAt: new Date() })
+    .where(and(eq(taskComments.id, commentId), eq(taskComments.taskId, id), eq(taskComments.tenantId, tenant.tenantId), isNull(taskComments.deletedAt)))
     .returning({ id: taskComments.id })
 
   if (!deleted) return c.json({ error: 'Comment not found' }, 404)
@@ -509,10 +581,29 @@ tasksRouter.post('/:id/tags', validate(taskTagSchema, 'json'), async (c) => {
 
   if (!task) return c.json({ error: 'Task not found' }, 404)
 
-  await db.insert(taskTagMappings).values({
-    taskId: id,
-    tagId,
+  const tag = await db.query.taskTags.findFirst({
+    where: and(
+      eq(taskTags.id, tagId),
+      eq(taskTags.projectId, task.projectId),
+      eq(taskTags.tenantId, tenant.tenantId),
+      isNull(taskTags.deletedAt),
+    ),
+    columns: { id: true },
   })
+  if (!tag) return c.json({ error: 'Tag not found' }, 404)
+
+  try {
+    await db.insert(taskTagMappings).values({
+      tenantId: tenant.tenantId,
+      taskId: id,
+      tagId,
+    })
+  } catch (e) {
+    if ((e as { code?: string })?.code === '23505') {
+      return c.json({ error: 'Tag sudah terpasang pada task ini' }, 409)
+    }
+    throw e
+  }
 
   return c.json({ message: 'Tag added' }, 201)
 })
@@ -538,7 +629,7 @@ tasksRouter.delete('/:id/tags/:tagId', async (c) => {
   if (!task) return c.json({ error: 'Task not found' }, 404)
 
   await db.delete(taskTagMappings).where(
-    and(eq(taskTagMappings.taskId, id), eq(taskTagMappings.tagId, tagId))
+    and(eq(taskTagMappings.taskId, id), eq(taskTagMappings.tagId, tagId), eq(taskTagMappings.tenantId, tenant.tenantId))
   )
 
   return c.json({ message: 'Tag removed' })
@@ -561,7 +652,7 @@ tasksRouter.delete('/:id', async (c) => {
   const [deleted] = await db
     .update(tasks)
     .set({ deletedAt: new Date(), updatedAt: new Date() })
-    .where(and(eq(tasks.id, id), inArray(tasks.projectId, tenantProjectIds)))
+    .where(and(eq(tasks.id, id), inArray(tasks.projectId, tenantProjectIds), isNull(tasks.deletedAt)))
     .returning()
 
   if (!deleted) return c.json({ error: 'Task not found' }, 404)

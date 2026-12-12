@@ -1,11 +1,11 @@
-import { pgTable, uuid, varchar, text, boolean, decimal, integer, timestamp, jsonb } from 'drizzle-orm/pg-core'
+import { pgTable, uniqueIndex, uuid, varchar, text, boolean, decimal, integer, timestamp, jsonb } from 'drizzle-orm/pg-core'
 import { tenants } from './tenants'
 import { catalogCategories } from './catalog-categories'
 
 export const catalogItems = pgTable('catalog_items', {
   id: uuid('id').defaultRandom().primaryKey(),
   tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
-  itemCode: varchar('item_code', { length: 100 }).notNull().unique(),
+  itemCode: varchar('item_code', { length: 100 }).notNull(),
   name: varchar('name', { length: 255 }).notNull(),
   type: varchar('type', { length: 50 }).notNull(),
   categoryId: uuid('category_id').references(() => catalogCategories.id, { onDelete: 'set null' }),
@@ -21,7 +21,7 @@ export const catalogItems = pgTable('catalog_items', {
   imageUrls: jsonb('image_urls').$type<string[]>().default([]).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
-})
+}, (table) => [uniqueIndex('catalog_items_tenant_code_unique').on(table.tenantId, table.itemCode)])
 
 export type CatalogItem = typeof catalogItems.$inferSelect
 export type NewCatalogItem = typeof catalogItems.$inferInsert

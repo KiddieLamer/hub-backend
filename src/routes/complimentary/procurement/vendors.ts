@@ -1,12 +1,13 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { eq, and, SQL, ilike, count } from 'drizzle-orm'
+import { eq, and, SQL, ilike, count, isNull } from 'drizzle-orm'
 import { db } from '../../../db'
 import { vendors } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
 import { parsePagination, paginated } from '../../../lib/pagination'
+import { platformScopeGuard } from '../../../lib/platform-scope'
 import { validate, getValidated } from '../../../middleware/validate'
 
 type Variables = AuthVariables & TenantVariables
@@ -14,6 +15,7 @@ type Variables = AuthVariables & TenantVariables
 const vendorsRouter = new Hono<{ Variables: Variables }>()
 vendorsRouter.use('*', authMiddleware)
 vendorsRouter.use('*', tenantMiddleware)
+vendorsRouter.use('*', platformScopeGuard('/api/procurement/vendors', (c) => c.json({ vendors: [], total: 0 })))
 vendorsRouter.use('*', requireModuleAccess('procurement:read', 'procurement:write'))
 
 const createVendorSchema = z.object({
@@ -38,7 +40,7 @@ vendorsRouter.get('/', async (c) => {
   const tenant = c.get('tenant')
   const { search } = c.req.query()
 
-  const conditions: SQL[] = [eq(vendors.tenantId, tenant.tenantId)]
+  const conditions: SQL[] = [eq(vendors.tenantId, tenant.tenantId), isNull(vendors.deletedAt)]
 
   if (search) conditions.push(ilike(vendors.companyName, `%${search}%`))
 
@@ -56,7 +58,7 @@ vendorsRouter.get('/:id', async (c) => {
   const { id } = c.req.param()
 
   const vendor = await db.query.vendors.findFirst({
-    where: and(eq(vendors.id, id), eq(vendors.tenantId, tenant.tenantId)),
+    where: and(eq(vendors.id, id), eq(vendors.tenantId, tenant.tenantId), isNull(vendors.deletedAt)),
   })
 
   if (!vendor) return c.json({ error: 'Vendor not found' }, 404)
@@ -91,7 +93,7 @@ vendorsRouter.patch('/:id', validate(updateVendorSchema, 'json'), async (c) => {
       rating: body.rating ? String(body.rating) : undefined,
       updatedAt: new Date(),
     })
-    .where(and(eq(vendors.id, id), eq(vendors.tenantId, tenant.tenantId)))
+    .where(and(eq(vendors.id, id), eq(vendors.tenantId, tenant.tenantId), isNull(vendors.deletedAt)))
     .returning()
 
   if (!updated) return c.json({ error: 'Vendor not found' }, 404)
@@ -107,7 +109,7 @@ vendorsRouter.delete('/:id', async (c) => {
   const [deleted] = await db
     .update(vendors)
     .set({ deletedAt: new Date(), updatedAt: new Date() })
-    .where(and(eq(vendors.id, id), eq(vendors.tenantId, tenant.tenantId)))
+    .where(and(eq(vendors.id, id), eq(vendors.tenantId, tenant.tenantId), isNull(vendors.deletedAt)))
     .returning()
 
   if (!deleted) return c.json({ error: 'Vendor not found' }, 404)

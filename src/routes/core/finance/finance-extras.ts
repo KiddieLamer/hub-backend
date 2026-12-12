@@ -157,10 +157,20 @@ function buildEntityRouter(entity: ExtraEntity) {
   const r = new Hono<{ Variables: Variables }>()
   r.use('*', authMiddleware)
   r.use('*', tenantMiddleware)
+  // Platform scope ('*'): hanya GET list (handler mengembalikan kosong aman);
+  // mutasi ditolak 400, bukan 500 dari filter uuid '*'.
+  r.use('*', async (c, next) => {
+    const tenant = c.get('tenant')
+    if (tenant?.tenantId === '*' && c.req.method !== 'GET') {
+      return c.json({ error: 'Tenant context required' }, 400)
+    }
+    await next()
+  })
   r.use('*', requireModuleAccess('finance:read', 'finance:write'))
 
   r.get('/', async (c) => {
     const tenant = c.get('tenant')
+    if (tenant.tenantId === '*') return c.json({ [entity.key]: [], total: 0 })
     const rows = await db
       .select()
       .from(entity.table)

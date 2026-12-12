@@ -80,7 +80,7 @@ async function roomProject(ctx: AiToolContext) {
       isNull(projects.deletedAt),
     ),
     columns: {
-      id: true, name: true, status: true, priority: true,
+      id: true, tenantId: true, name: true, status: true, priority: true,
       startDate: true, endDate: true, description: true, projectManagerId: true,
     },
   })
@@ -343,6 +343,7 @@ export const AI_TOOLS: ToolDefinition[] = [
       const [task] = await db
         .insert(tasks)
         .values({
+          tenantId: project.tenantId,
           projectId: project.id,
           columnId: column.id,
           title: args.title,
@@ -355,7 +356,7 @@ export const AI_TOOLS: ToolDefinition[] = [
         })
         .returning()
       if (assignees.length > 0) {
-        await db.insert(taskAssignees).values(assignees.map((userId) => ({ taskId: task.id, userId })))
+        await db.insert(taskAssignees).values(assignees.map((userId) => ({ tenantId: task.tenantId, taskId: task.id, userId })))
       }
 
       const author = displayName(ctx.user)
@@ -501,7 +502,7 @@ export const AI_TOOLS: ToolDefinition[] = [
       if (added.length > 0) {
         await db
           .insert(taskAssignees)
-          .values(added.map((userId) => ({ taskId: task.id, userId })))
+          .values(added.map((userId) => ({ tenantId: task.tenantId, taskId: task.id, userId })))
           .onConflictDoNothing()
       }
 

@@ -1,4 +1,5 @@
-import { pgTable, uuid, varchar, timestamp, integer, unique } from 'drizzle-orm/pg-core'
+import { pgTable, uuid, varchar, timestamp, integer, uniqueIndex } from 'drizzle-orm/pg-core'
+import { sql } from 'drizzle-orm'
 import { tenants } from './tenants'
 import { roles } from './roles'
 
@@ -13,9 +14,12 @@ export const positions = pgTable('positions', {
   defaultRoleId: uuid('default_role_id').references(() => roles.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
-}, (t) => [
-  unique('positions_tenant_name_uniq').on(t.tenantId, t.name),
-])
+  deletedAt: timestamp('deleted_at'),
+}, (t) => ({
+  tenantNameUq: uniqueIndex('positions_tenant_name_uq')
+    .on(t.tenantId, t.name)
+    .where(sql`${t.deletedAt} is null`),
+}))
 
 export type Position = typeof positions.$inferSelect
 export type NewPosition = typeof positions.$inferInsert

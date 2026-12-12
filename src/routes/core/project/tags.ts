@@ -14,6 +14,12 @@ type Variables = AuthVariables & TenantVariables
 const tagsRouter = new Hono<{ Variables: Variables }>()
 tagsRouter.use('*', authMiddleware)
 tagsRouter.use('*', tenantMiddleware)
+tagsRouter.use('*', async (c, next) => {
+  if (c.get('tenant')?.tenantId === '*' && c.req.method !== 'GET') {
+    return c.json({ error: 'Tenant context required' }, 400)
+  }
+  await next()
+})
 tagsRouter.use('*', requireModuleAccess('projects:read', 'projects:write'))
 
 const createTagSchema = z.object({
@@ -47,8 +53,8 @@ tagsRouter.get('/', async (c) => {
 
   // Platform scope (hub-admin): gabungan tags semua tenant.
   const conditions: SQL[] = isPlatformScope(c)
-    ? []
-    : [inArray(taskTags.projectId, tenantProjectIds)]
+    ? [isNull(taskTags.deletedAt)]
+    : [inArray(taskTags.projectId, tenantProjectIds), isNull(taskTags.deletedAt)]
 
   if (projectId) conditions.push(eq(taskTags.projectId, projectId))
 
@@ -83,7 +89,7 @@ tagsRouter.post('/', validate(createTagSchema, 'json'), async (c) => {
 
   if (!projectAllowed) return c.json({ error: 'Project not found' }, 404)
 
-  const [tag] = await db.insert(taskTags).values(body).returning()
+  const [tag] = await db.insert(taskTags).values({ ...body, tenantId: tenant.tenantId }).returning()
 
   return c.json({ tag }, 201)
 })
@@ -100,7 +106,7 @@ tagsRouter.patch('/:id', validate(updateTagSchema, 'json'), async (c) => {
     .where(and(eq(projects.tenantId, tenant.tenantId), isNull(projects.deletedAt)))
 
   const tag = await db.query.taskTags.findFirst({
-    where: and(eq(taskTags.id, id), inArray(taskTags.projectId, tenantProjectIds)),
+    where: and(eq(taskTags.id, id), inArray(taskTags.projectId, tenantProjectIds), isNull(taskTags.deletedAt)),
   })
 
   if (!tag) return c.json({ error: 'Tag not found' }, 404)
@@ -127,15 +133,16 @@ tagsRouter.delete('/:id', async (c) => {
     .where(and(eq(projects.tenantId, tenant.tenantId), isNull(projects.deletedAt)))
 
   const tag = await db.query.taskTags.findFirst({
-    where: and(eq(taskTags.id, id), inArray(taskTags.projectId, tenantProjectIds)),
+    where: and(eq(taskTags.id, id), inArray(taskTags.projectId, tenantProjectIds), isNull(taskTags.deletedAt)),
   })
 
   if (!tag) return c.json({ error: 'Tag not found' }, 404)
 
   // SECURITY: scope delete by tenant (via project subquery), not just id.
   await db
-    .delete(taskTags)
-    .where(and(eq(taskTags.id, id), inArray(taskTags.projectId, tenantProjectIds)))
+    .update(taskTags)
+    .set({ deletedAt: new Date() })
+    .where(and(eq(taskTags.id, id), inArray(taskTags.projectId, tenantProjectIds), isNull(taskTags.deletedAt)))
 
   return c.json({ message: 'Tag deleted' })
 })

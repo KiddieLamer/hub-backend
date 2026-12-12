@@ -15,6 +15,16 @@ const bookingsRouter = new Hono<{ Variables: Variables }>()
 
 bookingsRouter.use('*', authMiddleware)
 bookingsRouter.use('*', tenantMiddleware)
+// Platform scope ('*'): hanya GET list (handler mengembalikan kosong aman);
+// selain itu tolak 400, bukan 500 dari filter uuid '*'.
+bookingsRouter.use('*', async (c, next) => {
+  const tenant = c.get('tenant')
+  if (tenant?.tenantId === '*') {
+    const allowed = c.req.method === 'GET' && (c.req.path === '/api/bookings' || c.req.path === '/api/bookings/')
+    if (!allowed) return c.json({ error: 'Tenant context required' }, 400)
+  }
+  await next()
+})
 bookingsRouter.use('*', requireModuleAccess('crm:read', 'crm:write'))
 
 const createBookingSchema = z.object({
@@ -35,6 +45,8 @@ const updateBookingSchema = createBookingSchema.partial()
 bookingsRouter.get('/', async (c) => {
   const tenant = c.get('tenant')
   const { page, limit, offset } = parsePagination(c)
+
+  if (tenant.tenantId === '*') return c.json(paginated('bookings', [], 0, { page, limit, offset }))
 
   const where = eq(bookings.tenantId, tenant.tenantId)
 
@@ -97,6 +109,19 @@ bookingsRouter.patch('/:id', validate(updateBookingSchema, 'json'), async (c) =>
   const tenant = c.get('tenant')
   const { id } = c.req.param()
   const body = getValidated<typeof updateBookingSchema>(c, 'json')!
+
+  // clientId yang diganti lewat PATCH wajib milik tenant yang sama (parity create).
+  if (body.clientId !== undefined) {
+    const client = await db.query.clients.findFirst({
+      where: and(
+        eq(clients.id, body.clientId),
+        eq(clients.tenantId, tenant.tenantId),
+        isNull(clients.deletedAt),
+      ),
+      columns: { id: true },
+    })
+    if (!client) return c.json({ error: 'Client not found in this tenant' }, 400)
+  }
 
   const [updated] = await db
     .update(bookings)

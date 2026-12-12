@@ -107,24 +107,28 @@ async function seed() {
   console.log('Created 2 projects')
 
   const [col1] = await db.insert(kanbanColumns).values({
+    tenantId: project1.tenantId,
     projectId: project1.id,
     name: 'To Do',
     position: 0,
   }).returning()
 
   const [col2] = await db.insert(kanbanColumns).values({
+    tenantId: project1.tenantId,
     projectId: project1.id,
     name: 'In Progress',
     position: 1,
   }).returning()
 
   const [col3] = await db.insert(kanbanColumns).values({
+    tenantId: project2.tenantId,
     projectId: project2.id,
     name: 'To Do',
     position: 0,
   }).returning()
 
   const [col4] = await db.insert(kanbanColumns).values({
+    tenantId: project2.tenantId,
     projectId: project2.id,
     name: 'In Progress',
     position: 1,
@@ -132,6 +136,7 @@ async function seed() {
 
   await db.insert(tasks).values([
     {
+      tenantId: project1.tenantId,
       projectId: project1.id,
       columnId: col2.id,
       title: 'Design mockup homepage',
@@ -141,6 +146,7 @@ async function seed() {
       position: 0,
     },
     {
+      tenantId: project1.tenantId,
       projectId: project1.id,
       columnId: col1.id,
       title: 'Setup CI/CD pipeline',
@@ -150,6 +156,7 @@ async function seed() {
       position: 1,
     },
     {
+      tenantId: project2.tenantId,
       projectId: project2.id,
       columnId: col3.id,
       title: 'Define API endpoints',
@@ -159,6 +166,7 @@ async function seed() {
       position: 0,
     },
     {
+      tenantId: project2.tenantId,
       projectId: project2.id,
       columnId: col3.id,
       title: 'Create database schema',
@@ -168,6 +176,7 @@ async function seed() {
       position: 1,
     },
     {
+      tenantId: project2.tenantId,
       projectId: project2.id,
       columnId: col4.id,
       title: 'Setup project repository',

@@ -32,6 +32,13 @@ import expenseCategoriesRouter from './routes/core/finance/expense-categories'
 import expenseClaimsRouter from './routes/core/finance/expense-claims'
 import departmentBudgetsRouter from './routes/core/finance/department-budgets'
 import invoicesRouter from './routes/core/finance/invoices'
+import { accountsRouter, journalEntriesRouter } from './routes/core/finance/journal'
+import { reportsRouter } from './routes/core/finance/reports'
+import contractsRouter from './routes/core/finance/partner-contracts'
+import socialPostsRouter from './routes/core/social/posts'
+import { analyticAccountsRouter } from './routes/core/finance/analytic-accounts'
+import { posSalesRouter } from './routes/core/procurement/pos-sales'
+import { reservationsRouter } from './routes/core/catalog/reservations'
 import {
   financeScenariosRouter,
   financeDepositsRouter,
@@ -135,6 +142,12 @@ app.route('/api/finance/expense-categories', expenseCategoriesRouter)
 app.route('/api/finance/expense-claims', expenseClaimsRouter)
 app.route('/api/finance/department-budgets', departmentBudgetsRouter)
 app.route('/api/finance/invoices', invoicesRouter)
+app.route('/api/finance/accounts', accountsRouter)
+app.route('/api/finance/journal-entries', journalEntriesRouter)
+app.route('/api/finance/reports', reportsRouter)
+app.route('/api/finance/partner-contracts', contractsRouter)
+app.route('/api/social/posts', socialPostsRouter)
+app.route('/api/finance/analytic-accounts', analyticAccountsRouter)
 app.route('/api/finance/scenarios', financeScenariosRouter)
 app.route('/api/finance/deposits', financeDepositsRouter)
 app.route('/api/finance/tax-codes', financeTaxCodesRouter)
@@ -156,10 +169,12 @@ app.route('/api/catalog/uploads', catalogUploadsRouter)
 app.route('/api/catalog/amenities', catalogAmenitiesRouter)
 app.route('/api/catalog/amenity-groups', catalogAmenityGroupsRouter)
 app.route('/api/catalog/stock-counts', stockCountsRouter)
+app.route('/api/catalog/reservations', reservationsRouter)
 app.route('/api/catalog/recipes', catalogRecipesRouter)
 app.route('/api/catalog/subscriptions', subscriptionsRouter)
 app.route('/api/suppliers', suppliersRouter)
 app.route('/api/pos', posRouter)
+app.route('/api/pos-sales', posSalesRouter)
 app.route('/api/stock-movements', stockMovementsRouter)
 
 // ============ FAST ============

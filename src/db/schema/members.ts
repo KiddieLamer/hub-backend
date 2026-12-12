@@ -13,6 +13,7 @@ export const tenantMembers = pgTable('tenant_members', {
   jobTitle: varchar('job_title', { length: 255 }),
   positionId: uuid('position_id').references(() => positions.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at').defaultNow().notNull(),
+  deletedAt: timestamp('deleted_at'),
 })
 
 export type TenantMember = typeof tenantMembers.$inferSelect

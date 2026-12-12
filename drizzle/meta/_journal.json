@@ -162,6 +162,104 @@
       "when": 1797016140765,
       "tag": "0022_aspiring_human_fly",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1797028829645,
+      "tag": "0023_p0_doc_numbers_tenant_unique_sequences",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1797031142192,
+      "tag": "0024_p1_tax_code_snapshots_per_line",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1797032228230,
+      "tag": "0025_p2_journal_accounts",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1797033763829,
+      "tag": "0026_p0catalog_tenant_uniques",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1797033788908,
+      "tag": "0027_p0catalog_stock_movements_tenant",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1797034337663,
+      "tag": "0028_p1catalog_po_gr_lines",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1797034740598,
+      "tag": "0029_p2catalog_location_balances_reservations",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1797036666175,
+      "tag": "0030_p1reporting_analytic_accounts",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1797037063696,
+      "tag": "0031_p2reporting_fiscal_year_start",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1797037479952,
+      "tag": "0032_p0p1p2_hris_hardening",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1797041517353,
+      "tag": "0033_wavec_p0p1p2_schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1797060100608,
+      "tag": "0034_waved_p0p1p2_schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1797060256935,
+      "tag": "0035_waved_drop_vertical_code",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1797060419236,
+      "tag": "0036_waved_positions_partial_unique",
+      "breakpoints": true
     }
   ]
 }

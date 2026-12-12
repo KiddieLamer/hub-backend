@@ -11,6 +11,7 @@ import {
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
+import { platformScopeGuard } from '../../../lib/platform-scope'
 import { validate, getValidated } from '../../../middleware/validate'
 
 type Variables = AuthVariables & TenantVariables
@@ -18,6 +19,7 @@ type Variables = AuthVariables & TenantVariables
 const groupsRouter = new Hono<{ Variables: Variables }>()
 groupsRouter.use('*', authMiddleware)
 groupsRouter.use('*', tenantMiddleware)
+groupsRouter.use('*', platformScopeGuard('/api/catalog/amenity-groups', (c) => c.json({ groups: [] })))
 groupsRouter.use('*', requireModuleAccess('catalog:read', 'catalog:write'))
 
 const groupSchema = z.object({

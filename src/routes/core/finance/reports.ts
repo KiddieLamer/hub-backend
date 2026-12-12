@@ -1,0 +1,769 @@
+import { Hono } from 'hono'
+import { and, eq, isNull, sql } from 'drizzle-orm'
+import { db } from '../../../db'
+import { accounts, analyticAccounts, clients, tenants } from '../../../db/schema'
+import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
+import { requireModuleAccess } from '../../../middleware/rbac'
+import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
+import { toCents, fromCents, sumCents } from '../../../lib/money'
+
+type Variables = AuthVariables & TenantVariables
+
+export const reportsRouter = new Hono<{ Variables: Variables }>()
+reportsRouter.use('*', authMiddleware)
+reportsRouter.use('*', tenantMiddleware)
+reportsRouter.use('*', requireModuleAccess('finance:read', 'finance:write'))
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+function ymd(d: Date = new Date()): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+function isValidYmd(s: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false
+  const [y, m, d] = s.split('-').map(Number)
+  const date = new Date(y, m - 1, d)
+  return date.getFullYear() === y && date.getMonth() === m - 1 && date.getDate() === d
+}
+
+/**
+ * Awal tahun fiskal yang memuat `dateStr` untuk bulan awal fiskal tertentu
+ * (P2-reporting, `tenants.fiscal_year_start_month` 1–12; default 1 = kalender).
+ */
+function fyStartFor(dateStr: string, startMonth: number): string {
+  const year = Number(dateStr.slice(0, 4))
+  const month = Number(dateStr.slice(5, 7))
+  const fyYear = month >= startMonth ? year : year - 1
+  return `${fyYear}-${String(startMonth).padStart(2, '0')}-01`
+}
+
+/** Bulan awal fiskal tenant dari konfigurasi; platform scope/aneh → 1. */
+async function resolveFiscalMonth(tenantId: string): Promise<number> {
+  if (!tenantId || tenantId === '*') return 1
+  const row = await db.query.tenants.findFirst({
+    where: eq(tenants.id, tenantId),
+    columns: { fiscalYearStartMonth: true },
+  })
+  const m = row?.fiscalYearStartMonth
+  return typeof m === 'number' && m >= 1 && m <= 12 ? m : 1
+}
+
+const PL_TYPES = ['revenue', 'expense']
+const ASSET_TYPES = ['receivable', 'cash', 'inventory']
+const LIABILITY_TYPES = ['payable', 'tax_payable']
+
+function resolveRange(c: any, fiscalMonth = 1): { from: string; to: string } | Response {
+  const toRaw = c.req.query('to') || c.req.query('asOf') || ymd()
+  const fromRaw = c.req.query('from') || fyStartFor(toRaw, fiscalMonth)
+  if (!isValidYmd(toRaw) || !isValidYmd(fromRaw)) {
+    return c.json({ error: 'Parameter tanggal harus format YYYY-MM-DD yang valid' }, 400)
+  }
+  if (fromRaw > toRaw) {
+    return c.json({ error: 'Rentang tanggal tidak valid (from melewati to)' }, 400)
+  }
+  return { from: fromRaw, to: toRaw }
+}
+
+const ZERO_TB = { initialDebit: '0.00', initialCredit: '0.00', debit: '0.00', credit: '0.00', endingDebit: '0.00', endingCredit: '0.00' }
+
+function isPlatformWild(c: any): boolean {
+  const tenant = c.get('tenant') as { tenantId?: string } | undefined
+  return tenant?.tenantId === '*'
+}
+
+function splitSigned(signedCents: bigint): { debit: string; credit: string } {
+  return signedCents >= 0n
+    ? { debit: fromCents(signedCents), credit: '0.00' }
+    : { debit: '0.00', credit: fromCents(-signedCents) }
+}
+
+type AggRow = {
+  accountId: string; code: string; name: string; type: string
+  initialDebit: string; initialCredit: string; debit: string; credit: string
+  analyticAccountId?: string | null
+  analyticCode?: string | null
+  analyticName?: string | null
+}
+
+/** Validasi parameter analitik: ada di tenant → id; tidak ada → Response 404. */
+async function resolveAnalyticFilter(c: any, tenantId: string): Promise<string | null | Response> {
+  const analyticAccountId = c.req.query('analyticAccountId') || undefined
+  if (!analyticAccountId) return null
+  const acc = await db.query.analyticAccounts.findFirst({
+    where: and(eq(analyticAccounts.id, analyticAccountId), eq(analyticAccounts.tenantId, tenantId)),
+    columns: { id: true },
+  })
+  if (!acc) return c.json({ error: 'Analytic account not found in this tenant' }, 404)
+  return analyticAccountId
+}
+
+/**
+ * Agregasi per akun dalam satu query SQL: saldo awal terpisah BS/PL
+ * (BS: semua sebelum `from`; PL: sejak awal tahun fiskal `from`), mutasi
+ * periode, dan saldo akhir diturunkan di aplikasi dari string cents.
+ */
+async function aggregateAccounts(tenantId: string, from: string, to: string, fyStartDate: string, analyticAccountId?: string | null): Promise<AggRow[]> {
+  const rows = await db.execute(sql`
+    select
+      a.id as account_id, a.code, a.name, a.type,
+      coalesce(sum(l.debit) filter (
+        where je.entry_date < ${from}
+          and (a.type not in ('revenue', 'expense') or je.entry_date >= ${fyStartDate})
+      ), 0) as initial_debit,
+      coalesce(sum(l.credit) filter (
+        where je.entry_date < ${from}
+          and (a.type not in ('revenue', 'expense') or je.entry_date >= ${fyStartDate})
+      ), 0) as initial_credit,
+      coalesce(sum(l.debit) filter (where je.entry_date >= ${from} and je.entry_date <= ${to}), 0) as debit,
+      coalesce(sum(l.credit) filter (where je.entry_date >= ${from} and je.entry_date <= ${to}), 0) as credit
+    from accounts a
+    left join journal_lines l on l.account_id = a.id and l.tenant_id = ${tenantId}
+      ${analyticAccountId ? sql`and l.analytic_account_id = ${analyticAccountId}` : sql``}
+    left join journal_entries je on je.id = l.journal_entry_id and je.tenant_id = ${tenantId}
+    where a.tenant_id = ${tenantId}
+    group by a.id, a.code, a.name, a.type
+    order by a.code
+  `)
+  return (rows as unknown as Array<Record<string, unknown>>).map((r) => ({
+    accountId: String(r.account_id),
+    code: String(r.code),
+    name: String(r.name),
+    type: String(r.type),
+    initialDebit: String(r.initial_debit),
+    initialCredit: String(r.initial_credit),
+    debit: String(r.debit),
+    credit: String(r.credit),
+  }))
+}
+
+/** Seperti aggregateAccounts tetapi baris dipecah per dimensi analitik (null = "Tanpa analitik"). */
+async function aggregateAccountsGrouped(tenantId: string, from: string, to: string, fyStartDate: string): Promise<AggRow[]> {
+  const rows = await db.execute(sql`
+    select
+      a.id as account_id, a.code, a.name, a.type,
+      l.analytic_account_id, aa.code as analytic_code, aa.name as analytic_name,
+      coalesce(sum(l.debit) filter (
+        where je.entry_date < ${from}
+          and (a.type not in ('revenue', 'expense') or je.entry_date >= ${fyStartDate})
+      ), 0) as initial_debit,
+      coalesce(sum(l.credit) filter (
+        where je.entry_date < ${from}
+          and (a.type not in ('revenue', 'expense') or je.entry_date >= ${fyStartDate})
+      ), 0) as initial_credit,
+      coalesce(sum(l.debit) filter (where je.entry_date >= ${from} and je.entry_date <= ${to}), 0) as debit,
+      coalesce(sum(l.credit) filter (where je.entry_date >= ${from} and je.entry_date <= ${to}), 0) as credit
+    from accounts a
+    left join journal_lines l on l.account_id = a.id and l.tenant_id = ${tenantId}
+    left join journal_entries je on je.id = l.journal_entry_id and je.tenant_id = ${tenantId}
+    left join analytic_accounts aa on aa.id = l.analytic_account_id and aa.tenant_id = ${tenantId}
+    where a.tenant_id = ${tenantId}
+    group by a.id, a.code, a.name, a.type, l.analytic_account_id, aa.code, aa.name
+    order by a.code, aa.code nulls last
+  `)
+  return (rows as unknown as Array<Record<string, unknown>>).map((r) => ({
+    accountId: String(r.account_id),
+    code: String(r.code),
+    name: String(r.name),
+    type: String(r.type),
+    initialDebit: String(r.initial_debit),
+    initialCredit: String(r.initial_credit),
+    debit: String(r.debit),
+    credit: String(r.credit),
+    analyticAccountId: (r.analytic_account_id as string | null) ?? null,
+    analyticCode: (r.analytic_code as string | null) ?? null,
+    analyticName: (r.analytic_name as string | null) ?? 'Tanpa analitik',
+  }))
+}
+
+function endingCents(row: AggRow): bigint {
+  return (toCents(row.initialDebit) - toCents(row.initialCredit)) + (toCents(row.debit) - toCents(row.credit))
+}
+
+// ── Trial Balance ──────────────────────────────────────────────────────────
+
+reportsRouter.get('/trial-balance', async (c) => {
+  const tenant = c.get('tenant')
+  const fyMonth = await resolveFiscalMonth(tenant.tenantId)
+  const range = resolveRange(c, fyMonth)
+  if (range instanceof Response) return range
+  const includeZero = c.req.query('includeZero') === 'true'
+
+  if (isPlatformWild(c)) {
+    return c.json({ from: range.from, to: range.to, rows: [], totals: ZERO_TB })
+  }
+
+  const analyticAccountId = await resolveAnalyticFilter(c, tenant.tenantId)
+  if (analyticAccountId instanceof Response) return analyticAccountId
+  const groupByAnalytic = c.req.query('groupByAnalytic') === 'true'
+
+  const fystart = fyStartFor(range.from, fyMonth)
+  const rowsRaw = groupByAnalytic && !analyticAccountId
+    ? await aggregateAccountsGrouped(tenant.tenantId, range.from, range.to, fystart)
+    : await aggregateAccounts(tenant.tenantId, range.from, range.to, fystart, analyticAccountId)
+
+  const rows = rowsRaw
+    .map((r) => {
+      const init = splitSigned(toCents(r.initialDebit) - toCents(r.initialCredit))
+      const ending = splitSigned(endingCents(r))
+      return {
+        accountId: r.accountId,
+        code: r.code,
+        name: r.name,
+        type: r.type,
+        analyticAccountId: r.analyticAccountId ?? null,
+        analyticCode: r.analyticCode ?? null,
+        analyticName: r.analyticName ?? null,
+        initialDebit: init.debit,
+        initialCredit: init.credit,
+        debit: r.debit,
+        credit: r.credit,
+        endingDebit: ending.debit,
+        endingCredit: ending.credit,
+      }
+    })
+    .filter((r) =>
+      includeZero ||
+      [r.initialDebit, r.initialCredit, r.debit, r.credit, r.endingDebit, r.endingCredit].some((v) => toCents(v) !== 0n),
+    )
+
+  const totals = {
+    initialDebit: fromCents(sumCents(rowsRaw.map((r) => toCents(r.initialDebit)))),
+    initialCredit: fromCents(sumCents(rowsRaw.map((r) => toCents(r.initialCredit)))),
+    debit: fromCents(sumCents(rowsRaw.map((r) => toCents(r.debit)))),
+    credit: fromCents(sumCents(rowsRaw.map((r) => toCents(r.credit)))),
+    endingDebit: fromCents(sumCents(rows.map((r) => toCents(r.endingDebit)))),
+    endingCredit: fromCents(sumCents(rows.map((r) => toCents(r.endingCredit)))),
+  }
+  // ending totals dari baris yang ditampilkan; debit/credit/initial dari semua akun
+  // (akun nol tidak berkontribusi) — samakan dengan menghitung ulang dari rowsRaw:
+  totals.endingDebit = fromCents(sumCents(rowsRaw.map((r) => {
+    const e = endingCents(r)
+    return e > 0n ? e : 0n
+  })))
+  totals.endingCredit = fromCents(sumCents(rowsRaw.map((r) => {
+    const e = endingCents(r)
+    return e < 0n ? -e : 0n
+  })))
+
+  return c.json({ from: range.from, to: range.to, rows, totals })
+})
+
+// ── General Ledger ─────────────────────────────────────────────────────────
+
+reportsRouter.get('/general-ledger', async (c) => {
+  const tenant = c.get('tenant')
+  const fyMonth = await resolveFiscalMonth(tenant.tenantId)
+  const range = resolveRange(c, fyMonth)
+  if (range instanceof Response) return range
+
+  if (isPlatformWild(c)) {
+    return c.json({ from: range.from, to: range.to, accounts: [] })
+  }
+
+  const accountId = c.req.query('accountId') || undefined
+  const clientId = c.req.query('clientId') || undefined
+
+  if (accountId) {
+    const acc = await db.query.accounts.findFirst({
+      where: and(eq(accounts.id, accountId), eq(accounts.tenantId, tenant.tenantId)),
+      columns: { id: true },
+    })
+    if (!acc) return c.json({ error: 'Account not found in this tenant' }, 404)
+  }
+  if (clientId) {
+    const client = await db.query.clients.findFirst({
+      where: and(eq(clients.id, clientId), eq(clients.tenantId, tenant.tenantId)),
+      columns: { id: true },
+    })
+    if (!client) return c.json({ error: 'Client not found in this tenant' }, 404)
+  }
+
+  const analyticAccountId = await resolveAnalyticFilter(c, tenant.tenantId)
+  if (analyticAccountId instanceof Response) return analyticAccountId
+
+  const fystart = fyStartFor(range.from, fyMonth)
+  const agg = await aggregateAccounts(tenant.tenantId, range.from, range.to, fystart, analyticAccountId)
+  const openingByAccount = new Map<string, bigint>()
+  for (const a of agg) {
+    openingByAccount.set(a.accountId, toCents(a.initialDebit) - toCents(a.initialCredit))
+  }
+
+  // Kondisi memakai alias raw SQL (l/je) — eq() Drizzle menghasilkan nama
+  // tabel penuh yang tidak terlihat setelah alias di Postgres.
+  const conditions = [
+    sql`l.tenant_id = ${tenant.tenantId}`,
+    sql`je.entry_date >= ${range.from}`,
+    sql`je.entry_date <= ${range.to}`,
+  ]
+  if (accountId) conditions.push(sql`l.account_id = ${accountId}`)
+  if (clientId) conditions.push(sql`l.client_id = ${clientId}`)
+  if (analyticAccountId) conditions.push(sql`l.analytic_account_id = ${analyticAccountId}`)
+
+  const lineRows = await db.execute(sql`
+    select
+      l.account_id,
+      l.id as line_id,
+      je.entry_date,
+      je.journal_number,
+      je.source_number,
+      l.description,
+      l.debit,
+      l.credit,
+      sum(l.debit - l.credit) over (
+        partition by l.account_id
+        order by je.entry_date, je.journal_number, l.id
+      ) as running_period
+    from journal_lines l
+    join journal_entries je on je.id = l.journal_entry_id and je.tenant_id = ${tenant.tenantId}
+    join accounts a on a.id = l.account_id and a.tenant_id = ${tenant.tenantId}
+    where ${sql.join(conditions, sql` and `)}
+    order by a.code, je.entry_date, je.journal_number, l.id
+  `)
+
+  type GlLine = {
+    id: string; entryDate: string; journalNumber: string; sourceNumber: string | null
+    description: string | null; debit: string; credit: string; balance: string
+  }
+  const linesByAccount = new Map<string, GlLine[]>()
+  for (const raw of lineRows as unknown as Array<Record<string, unknown>>) {
+    const accId = String(raw.account_id)
+    const opening = openingByAccount.get(accId) ?? 0n
+    const line: GlLine = {
+      id: String(raw.line_id),
+      entryDate: String(raw.entry_date).slice(0, 10),
+      journalNumber: String(raw.journal_number),
+      sourceNumber: (raw.source_number as string | null) ?? null,
+      description: (raw.description as string | null) ?? null,
+      debit: String(raw.debit),
+      credit: String(raw.credit),
+      balance: fromCents(opening + toCents(String(raw.running_period))),
+    }
+    const arr = linesByAccount.get(accId) ?? []
+    arr.push(line)
+    linesByAccount.set(accId, arr)
+  }
+
+  const accountsOut = agg
+    .filter((a) => !accountId || a.accountId === accountId)
+    .map((a) => {
+      const opening = openingByAccount.get(a.accountId) ?? 0n
+      const lines = linesByAccount.get(a.accountId) ?? []
+      const closing = lines.length > 0 ? toCents(lines[lines.length - 1].balance) : opening
+      return {
+        accountId: a.accountId,
+        code: a.code,
+        name: a.name,
+        type: a.type,
+        openingBalance: fromCents(opening),
+        closingBalance: fromCents(closing),
+        lines,
+      }
+    })
+    .filter((a) => a.lines.length > 0 || (a.openingBalance !== '0.00' && a.openingBalance !== '-0.00'))
+
+  return c.json({ from: range.from, to: range.to, accounts: accountsOut })
+})
+
+// ── Balance Sheet ──────────────────────────────────────────────────────────
+
+reportsRouter.get('/balance-sheet', async (c) => {
+  const tenant = c.get('tenant')
+  const asOfRaw = c.req.query('asOf') || ymd()
+  if (!isValidYmd(asOfRaw)) {
+    return c.json({ error: 'Parameter asOf harus format YYYY-MM-DD yang valid' }, 400)
+  }
+  const asOf = asOfRaw
+  const includeZero = c.req.query('includeZero') === 'true'
+
+  if (isPlatformWild(c)) {
+    return c.json({
+      asOf,
+      assets: [], liabilities: [], equity: [],
+      retainedEarnings: '0.00', currentYearEarnings: '0.00',
+      totalAssets: '0.00', totalLiabilities: '0.00', totalEquity: '0.00',
+      balanced: true, unclassified: [],
+    })
+  }
+
+  const fyMonth = await resolveFiscalMonth(tenant.tenantId)
+  const fystart = fyStartFor(asOf, fyMonth)
+  // Saldo akhir per akun s.d. asOf (semua tanggal, tanpa batas bawah).
+  const rowsRaw = await aggregateAccounts(tenant.tenantId, '0001-01-01', asOf, fystart)
+
+  const assets: Array<{ accountId: string; code: string; name: string; amount: string }> = []
+  const liabilities: Array<{ accountId: string; code: string; name: string; amount: string }> = []
+  const unclassified: Array<{ accountId: string; code: string; name: string; type: string; endingBalance: string }> = []
+  let retainedCents = 0n
+  let currentCents = 0n
+
+  const plRows = rowsRaw.filter((r) => PL_TYPES.includes(r.type))
+  if (plRows.length > 0) {
+    const plAgg = await db.execute(sql`
+      select
+        coalesce(sum(l.credit - l.debit) filter (where je.entry_date < ${fystart}), 0) as retained,
+        coalesce(sum(l.credit - l.debit) filter (where je.entry_date >= ${fystart} and je.entry_date <= ${asOf}), 0) as current_year
+      from journal_lines l
+      join journal_entries je on je.id = l.journal_entry_id and je.tenant_id = ${tenant.tenantId}
+      join accounts a on a.id = l.account_id and a.tenant_id = ${tenant.tenantId}
+      where a.tenant_id = ${tenant.tenantId} and a.type in ('revenue', 'expense')
+    `)
+    const plRow = (plAgg as unknown as Array<Record<string, unknown>>)[0]
+    retainedCents = toCents(String(plRow.retained))
+    currentCents = toCents(String(plRow.current_year))
+  }
+
+  for (const r of rowsRaw) {
+    const ending = endingCents(r)
+    if (PL_TYPES.includes(r.type)) continue
+    if (ASSET_TYPES.includes(r.type)) {
+      if (includeZero || ending !== 0n) assets.push({ accountId: r.accountId, code: r.code, name: r.name, amount: fromCents(ending) })
+    } else if (LIABILITY_TYPES.includes(r.type)) {
+      if (includeZero || ending !== 0n) liabilities.push({ accountId: r.accountId, code: r.code, name: r.name, amount: fromCents(-ending) })
+    } else if (ending !== 0n) {
+      unclassified.push({ accountId: r.accountId, code: r.code, name: r.name, type: r.type, endingBalance: fromCents(ending) })
+    }
+  }
+
+  const totalAssetsCents = sumCents(assets.map((a) => toCents(a.amount)))
+  const totalLiabilitiesCents = sumCents(liabilities.map((a) => toCents(a.amount)))
+  const equityCents = retainedCents + currentCents
+  const balanced = totalAssetsCents === totalLiabilitiesCents + equityCents && unclassified.length === 0
+
+  return c.json({
+    asOf,
+    assets,
+    liabilities,
+    equity: [
+      { key: 'retained_earnings', label: 'Laba tahun sebelumnya', amount: fromCents(retainedCents) },
+      { key: 'current_year_earnings', label: 'Laba tahun berjalan', amount: fromCents(currentCents) },
+    ],
+    retainedEarnings: fromCents(retainedCents),
+    currentYearEarnings: fromCents(currentCents),
+    totalAssets: fromCents(totalAssetsCents),
+    totalLiabilities: fromCents(totalLiabilitiesCents),
+    totalEquity: fromCents(equityCents),
+    balanced,
+    unclassified,
+  })
+})
+
+// ── Profit & Loss ──────────────────────────────────────────────────────────
+
+reportsRouter.get('/profit-loss', async (c) => {
+  const tenant = c.get('tenant')
+  const fyMonth = await resolveFiscalMonth(tenant.tenantId)
+  const range = resolveRange(c, fyMonth)
+  if (range instanceof Response) return range
+  const includeZero = c.req.query('includeZero') === 'true'
+
+  if (isPlatformWild(c)) {
+    return c.json({ from: range.from, to: range.to, revenues: [], expenses: [], totalRevenue: '0.00', totalExpense: '0.00', netProfit: '0.00' })
+  }
+
+  const analyticAccountId = await resolveAnalyticFilter(c, tenant.tenantId)
+  if (analyticAccountId instanceof Response) return analyticAccountId
+
+  const fystart = fyStartFor(range.from, fyMonth)
+  const rowsRaw = await aggregateAccounts(tenant.tenantId, range.from, range.to, fystart, analyticAccountId)
+
+  const revenues: Array<{ accountId: string; code: string; name: string; amount: string }> = []
+  const expenses: Array<{ accountId: string; code: string; name: string; amount: string }> = []
+  let totalRevenueCents = 0n
+  let totalExpenseCents = 0n
+
+  for (const r of rowsRaw) {
+    if (r.type === 'revenue') {
+      const net = toCents(r.credit) - toCents(r.debit)
+      totalRevenueCents += net
+      if (includeZero || net !== 0n) revenues.push({ accountId: r.accountId, code: r.code, name: r.name, amount: fromCents(net) })
+    } else if (r.type === 'expense') {
+      const net = toCents(r.debit) - toCents(r.credit)
+      totalExpenseCents += net
+      if (includeZero || net !== 0n) expenses.push({ accountId: r.accountId, code: r.code, name: r.name, amount: fromCents(net) })
+    }
+  }
+
+  return c.json({
+    from: range.from,
+    to: range.to,
+    revenues,
+    expenses,
+    totalRevenue: fromCents(totalRevenueCents),
+    totalExpense: fromCents(totalExpenseCents),
+    netProfit: fromCents(totalRevenueCents - totalExpenseCents),
+  })
+})
+
+// ── Partner Statement (P1-reporting) ───────────────────────────────────────
+
+reportsRouter.get('/partner-statement', async (c) => {
+  const tenant = c.get('tenant')
+  const clientId = c.req.query('clientId') || undefined
+  const asOfRaw = c.req.query('asOf') || ymd()
+  if (!isValidYmd(asOfRaw)) {
+    return c.json({ error: 'Parameter asOf harus format YYYY-MM-DD yang valid' }, 400)
+  }
+  if (!clientId) return c.json({ error: 'Parameter clientId wajib diisi' }, 400)
+  const asOf = asOfRaw
+
+  const emptyStatement = {
+    clientId,
+    asOf,
+    journal: { openingBalance: '0.00', lines: [] as unknown[], closingBalance: '0.00' },
+    openItems: {
+      items: [] as unknown[],
+      buckets: { current: '0.00', b1_30: '0.00', b31_60: '0.00', b61_90: '0.00', b_over_90: '0.00' },
+      totalRemaining: '0.00',
+    },
+  }
+  if (isPlatformWild(c)) return c.json(emptyStatement)
+
+  const client = await db.query.clients.findFirst({
+    where: and(eq(clients.id, clientId), eq(clients.tenantId, tenant.tenantId), isNull(clients.deletedAt)),
+    columns: { id: true, name: true },
+  })
+  if (!client) return c.json({ error: 'Client not found in this tenant' }, 404)
+
+  const fyMonth = await resolveFiscalMonth(tenant.tenantId)
+  const fystart = fyStartFor(asOf, fyMonth)
+
+  // (1) Activity jurnal piutang client: saldo awal sebelum fy_start(asOf)
+  // (aturan BS §1.1) + mutasi tahun fiskal berjalan dengan saldo berjalan.
+  const openingRows = await db.execute(sql`
+    select coalesce(sum(l.debit - l.credit) filter (where je.entry_date < ${fystart}), 0) as opening
+    from journal_lines l
+    join journal_entries je on je.id = l.journal_entry_id and je.tenant_id = ${tenant.tenantId}
+    join accounts a on a.id = l.account_id and a.tenant_id = ${tenant.tenantId}
+    where l.tenant_id = ${tenant.tenantId} and l.client_id = ${clientId} and a.type = 'receivable'
+  `)
+  const openingCents = toCents(String((openingRows as unknown as Array<Record<string, unknown>>)[0]?.opening ?? '0.00'))
+
+  const lineRows = await db.execute(sql`
+    select
+      l.id as line_id,
+      je.entry_date,
+      je.journal_number,
+      je.source_number,
+      l.description,
+      l.debit,
+      l.credit,
+      sum(l.debit - l.credit) over (
+        order by je.entry_date, je.journal_number, l.id
+      ) as running_period
+    from journal_lines l
+    join journal_entries je on je.id = l.journal_entry_id and je.tenant_id = ${tenant.tenantId}
+    join accounts a on a.id = l.account_id and a.tenant_id = ${tenant.tenantId}
+    where l.tenant_id = ${tenant.tenantId} and l.client_id = ${clientId} and a.type = 'receivable'
+      and je.entry_date >= ${fystart} and je.entry_date <= ${asOf}
+    order by je.entry_date, je.journal_number, l.id
+  `)
+  const lines = (lineRows as unknown as Array<Record<string, unknown>>).map((r) => ({
+    id: String(r.line_id),
+    entryDate: String(r.entry_date).slice(0, 10),
+    journalNumber: String(r.journal_number),
+    sourceNumber: (r.source_number as string | null) ?? null,
+    description: (r.description as string | null) ?? null,
+    debit: String(r.debit),
+    credit: String(r.credit),
+    balance: fromCents(openingCents + toCents(String(r.running_period))),
+  }))
+  const closingCents = lines.length > 0 ? toCents(lines[lines.length - 1].balance) : openingCents
+
+  // (2) Open items operasional as-of: invoice belum terhapus dan bukan
+  // draft/cancelled; sisa = grandTotal − pembayaran non-void ≤ asOf.
+  const itemRows = await db.execute(sql`
+    select
+      i.id as invoice_id,
+      i.invoice_number,
+      i.issue_date,
+      i.due_date,
+      i.grand_total,
+      coalesce((
+        select sum(p.amount) from payments_received p
+        where p.invoice_id = i.id and p.tenant_id = ${tenant.tenantId}
+          and p.voided_at is null and p.payment_date::date <= ${asOf}
+      ), 0) as paid_amount
+    from invoices i
+    where i.tenant_id = ${tenant.tenantId} and i.client_id = ${clientId}
+      and i.deleted_at is null
+      and i.status not in ('draft', 'cancelled')
+      and i.issue_date <= ${asOf}
+    order by i.due_date, i.invoice_number
+  `)
+
+  const bucketOf = (dueDate: string): 'current' | 'b1_30' | 'b31_60' | 'b61_90' | 'b_over_90' => {
+    const days = Math.floor((Date.parse(asOf) - Date.parse(dueDate)) / 86_400_000)
+    if (days <= 0) return 'current'
+    if (days <= 30) return 'b1_30'
+    if (days <= 60) return 'b31_60'
+    if (days <= 90) return 'b61_90'
+    return 'b_over_90'
+  }
+
+  const bucketCents = { current: 0n, b1_30: 0n, b31_60: 0n, b61_90: 0n, b_over_90: 0n }
+  const items: Array<{
+    invoiceId: string; invoiceNumber: string; issueDate: string; dueDate: string
+    grandTotal: string; paidAmount: string; remaining: string; bucket: keyof typeof bucketCents
+  }> = []
+  for (const r of itemRows as unknown as Array<Record<string, unknown>>) {
+    const remaining = toCents(String(r.grand_total)) - toCents(String(r.paid_amount))
+    if (remaining <= 0n) continue
+    const bucket = bucketOf(String(r.due_date).slice(0, 10))
+    bucketCents[bucket] += remaining
+    items.push({
+      invoiceId: String(r.invoice_id),
+      invoiceNumber: String(r.invoice_number),
+      issueDate: String(r.issue_date).slice(0, 10),
+      dueDate: String(r.due_date).slice(0, 10),
+      grandTotal: String(r.grand_total),
+      paidAmount: String(r.paid_amount),
+      remaining: fromCents(remaining),
+      bucket,
+    })
+  }
+  const totalRemainingCents = sumCents(Object.values(bucketCents))
+
+  return c.json({
+    clientId,
+    clientName: client.name,
+    asOf,
+    journal: {
+      openingBalance: fromCents(openingCents),
+      lines,
+      closingBalance: fromCents(closingCents),
+    },
+    openItems: {
+      items,
+      buckets: {
+        current: fromCents(bucketCents.current),
+        b1_30: fromCents(bucketCents.b1_30),
+        b31_60: fromCents(bucketCents.b31_60),
+        b61_90: fromCents(bucketCents.b61_90),
+        b_over_90: fromCents(bucketCents.b_over_90),
+      },
+      totalRemaining: fromCents(totalRemainingCents),
+    },
+  })
+})
+
+// ── Rekonsiliasi ringan / tie-out (P2-reporting) ───────────────────────────
+
+reportsRouter.get('/reconcile-tieout', async (c) => {
+  const tenant = c.get('tenant')
+  const asOfRaw = c.req.query('asOf') || ymd()
+  if (!isValidYmd(asOfRaw)) {
+    return c.json({ error: 'Parameter asOf harus format YYYY-MM-DD yang valid' }, 400)
+  }
+  const asOf = asOfRaw
+  const tid = tenant.tenantId
+
+  if (isPlatformWild(c)) {
+    return c.json({ asOf, fiscalYearStartMonth: 1, rows: [], balanced: true })
+  }
+
+  const fyMonth = await resolveFiscalMonth(tid)
+
+  // Sisi jurnal: saldo per tipe akun s.d. asOf (debit − credit mentah).
+  const journalRows = await db.execute(sql`
+    select a.type, coalesce(sum(l.debit - l.credit) filter (where je.entry_date <= ${asOf}), 0) as balance
+    from accounts a
+    left join journal_lines l on l.account_id = a.id and l.tenant_id = ${tid}
+    left join journal_entries je on je.id = l.journal_entry_id and je.tenant_id = ${tid}
+    where a.tenant_id = ${tid} and a.type in ('receivable', 'cash', 'inventory', 'payable')
+    group by a.type
+  `)
+  const journalByType = new Map<string, bigint>()
+  for (const r of journalRows as unknown as Array<Record<string, unknown>>) {
+    journalByType.set(String(r.type), toCents(String(r.balance)))
+  }
+
+  // Sisi operasional piutang: invoice terbit (bukan draft/cancelled/deleted),
+  // sisa as-of dari pembayaran non-void — konsisten Partner Statement §2.6.
+  const receivableRows = await db.execute(sql`
+    select coalesce(sum(i.grand_total - coalesce((
+      select sum(p.amount) from payments_received p
+      where p.invoice_id = i.id and p.tenant_id = ${tid}
+        and p.voided_at is null and p.payment_date::date <= ${asOf}
+    ), 0)), 0) as total
+    from invoices i
+    where i.tenant_id = ${tid} and i.deleted_at is null
+      and i.status not in ('draft', 'cancelled') and i.issue_date <= ${asOf}
+  `)
+  const receivableOperational = toCents(String((receivableRows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
+
+  // Sisi operasional kas: pembayaran masuk non-void dikurangi gaji terbayar
+  // (P2-hris-audit), ditambah penjualan POS posted (P2-c), s.d. asOf — payroll
+  // void berstatus 'void' sehingga otomatis keluar, sebanding jurnalnya.
+  const cashRows = await db.execute(sql`
+    select
+      coalesce((select sum(amount) from payments_received
+        where tenant_id = ${tid} and voided_at is null and payment_date::date <= ${asOf}), 0)
+      - coalesce((select sum(net_salary) from payrolls
+        where tenant_id = ${tid} and status = 'paid' and voided_at is null
+          and paid_at::date <= ${asOf}), 0)
+      + coalesce((select sum(total) from pos_sales
+        where tenant_id = ${tid} and status = 'posted' and sold_at::date <= ${asOf}), 0) as total
+  `)
+  const cashOperational = toCents(String((cashRows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
+
+  // Sisi operasional persediaan & hutang: nilai GR yang memposting stok
+  // (status != returned) — quantity_received × unit_cost baris PO.
+  const grRows = await db.execute(sql`
+    select coalesce(sum(gl.quantity_received * pl.unit_cost), 0) as total
+    from goods_receipt_lines gl
+    join goods_receipts g on g.id = gl.gr_id and g.tenant_id = ${tid}
+    join po_lines pl on pl.id = gl.po_line_id and pl.tenant_id = ${tid}
+    where gl.tenant_id = ${tid} and g.status <> 'returned' and g.received_date::date <= ${asOf}
+  `)
+  const grOperational = toCents(String((grRows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
+
+  // Relief persediaan dari penjualan POS (P2-c): biaya snapshot baris POS
+  // posted s.d. asOf mengurangi operasional persediaan agar sebanding jurnal.
+  const cogsRows = await db.execute(sql`
+    select coalesce(sum(l.unit_cost * l.quantity), 0) as total
+    from pos_sale_lines l
+    join pos_sales ps on ps.id = l.pos_sale_id and ps.tenant_id = ${tid}
+    where l.tenant_id = ${tid} and ps.status = 'posted' and ps.sold_at::date <= ${asOf}
+  `)
+  const cogsOperational = toCents(String((cogsRows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
+
+  const pairs: Array<{ key: string; label: string; journalCents: bigint; operationalCents: bigint }> = [
+    { key: 'receivable', label: 'Piutang Usaha', journalCents: journalByType.get('receivable') ?? 0n, operationalCents: receivableOperational },
+    { key: 'cash', label: 'Kas & Bank', journalCents: journalByType.get('cash') ?? 0n, operationalCents: cashOperational },
+    { key: 'inventory', label: 'Persediaan', journalCents: journalByType.get('inventory') ?? 0n, operationalCents: grOperational - cogsOperational },
+    // Hutang disajikan positif dari sisi kredit jurnal agar sebanding operasional.
+    { key: 'payable', label: 'Hutang Usaha', journalCents: -(journalByType.get('payable') ?? 0n), operationalCents: grOperational },
+  ]
+
+  // Hutang operasional juga mencakup hutang gaji: potongan payroll paid
+  // non-void s.d. asOf belum terselesaikan ke pihak ketiga mana pun.
+  const salaryPayableRows = await db.execute(sql`
+    select coalesce(sum(total_deductions), 0) as total from payrolls
+    where tenant_id = ${tid} and status = 'paid' and voided_at is null
+      and paid_at::date <= ${asOf}
+  `)
+  const salaryPayable = toCents(String((salaryPayableRows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
+  for (const p of pairs) {
+    if (p.key === 'payable') p.operationalCents += salaryPayable
+  }
+
+  const rows = pairs.map((p) => {
+    const difference = p.journalCents - p.operationalCents
+    return {
+      key: p.key,
+      label: p.label,
+      journalAmount: fromCents(p.journalCents),
+      operationalAmount: fromCents(p.operationalCents),
+      difference: fromCents(difference),
+      balanced: difference === 0n,
+    }
+  })
+
+  return c.json({
+    asOf,
+    fiscalYearStartMonth: fyMonth,
+    rows,
+    balanced: rows.every((r) => r.balanced),
+  })
+})

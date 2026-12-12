@@ -15,6 +15,8 @@ export const overtimeRequests = pgTable('overtime_requests', {
   approvedBy: uuid('approved_by').references(() => users.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  amount: decimal('amount', { precision: 15, scale: 2 }),
+  deletedAt: timestamp('deleted_at'),
 })
 
 export type OvertimeRequest = typeof overtimeRequests.$inferSelect

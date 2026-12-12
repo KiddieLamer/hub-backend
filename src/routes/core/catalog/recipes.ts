@@ -11,6 +11,7 @@ import {
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
+import { platformScopeGuard } from '../../../lib/platform-scope'
 import { validate, getValidated } from '../../../middleware/validate'
 
 type Variables = AuthVariables & TenantVariables
@@ -18,6 +19,7 @@ type Variables = AuthVariables & TenantVariables
 const recipesRouter = new Hono<{ Variables: Variables }>()
 recipesRouter.use('*', authMiddleware)
 recipesRouter.use('*', tenantMiddleware)
+recipesRouter.use('*', platformScopeGuard('/api/catalog/recipes', (c) => c.json({ recipes: [] })))
 recipesRouter.use('*', requireModuleAccess('catalog:read', 'catalog:write'))
 
 const lineSchema = z.object({

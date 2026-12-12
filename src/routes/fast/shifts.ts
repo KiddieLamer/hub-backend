@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { eq, and, count } from 'drizzle-orm'
+import { eq, and, count, isNull } from 'drizzle-orm'
 import { db } from '../../db'
 import { shifts } from '../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../middleware/auth'
@@ -14,6 +14,14 @@ type Variables = AuthVariables & TenantVariables
 const shiftsRouter = new Hono<{ Variables: Variables }>()
 shiftsRouter.use('*', authMiddleware)
 shiftsRouter.use('*', tenantMiddleware)
+shiftsRouter.use('*', async (c, next) => {
+  const t = c.get('tenant')
+  if (t?.tenantId === '*') {
+    if (c.req.method !== 'GET') return c.json({ error: 'Tenant context required' }, 400)
+    c.set('tenant', { ...t, tenantId: '00000000-0000-0000-0000-000000000000' })
+  }
+  await next()
+})
 shiftsRouter.use('*', requireModuleAccess('hris:read', 'hris:write'))
 
 const createShiftSchema = z.object({
@@ -26,7 +34,7 @@ const createShiftSchema = z.object({
 shiftsRouter.get('/', async (c) => {
   const tenant = c.get('tenant')
   const pagination = parsePagination(c)
-  const where = eq(shifts.tenantId, tenant.tenantId)
+  const where = and(eq(shifts.tenantId, tenant.tenantId), isNull(shifts.deletedAt))
 
   const [data, [{ value: total }]] = await Promise.all([
     db.query.shifts.findMany({
@@ -62,7 +70,7 @@ shiftsRouter.patch('/:id', async (c) => {
   const [updated] = await db
     .update(shifts)
     .set({ ...body, updatedAt: new Date() })
-    .where(and(eq(shifts.id, id), eq(shifts.tenantId, tenant.tenantId)))
+    .where(and(eq(shifts.id, id), eq(shifts.tenantId, tenant.tenantId), isNull(shifts.deletedAt)))
     .returning()
 
   if (!updated) {
@@ -78,8 +86,9 @@ shiftsRouter.delete('/:id', async (c) => {
 
   // SECURITY: scope the delete to the caller's tenant.
   const [deleted] = await db
-    .delete(shifts)
-    .where(and(eq(shifts.id, id), eq(shifts.tenantId, tenant.tenantId)))
+    .update(shifts)
+    .set({ deletedAt: new Date(), updatedAt: new Date() })
+    .where(and(eq(shifts.id, id), eq(shifts.tenantId, tenant.tenantId), isNull(shifts.deletedAt)))
     .returning()
 
   if (!deleted) {

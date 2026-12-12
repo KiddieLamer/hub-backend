@@ -9,6 +9,7 @@ export const leaveTypes = pgTable('leave_types', {
   totalQuota: integer('total_quota').notNull(),
   description: varchar('description', { length: 500 }),
   createdAt: timestamp('created_at').defaultNow().notNull(),
+  deletedAt: timestamp('deleted_at'),
 })
 
 export type LeaveType = typeof leaveTypes.$inferSelect

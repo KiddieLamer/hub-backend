@@ -1,0 +1,2 @@
+ALTER TABLE "positions" DROP CONSTRAINT "positions_tenant_name_uniq";--> statement-breakpoint
+CREATE UNIQUE INDEX "positions_tenant_name_uq" ON "positions" USING btree ("tenant_id","name") WHERE "positions"."deleted_at" is null;

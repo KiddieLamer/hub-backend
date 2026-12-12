@@ -1,7 +1,7 @@
 import { Hono } from 'hono'
-import { eq, and } from 'drizzle-orm'
+import { eq, and, isNull } from 'drizzle-orm'
 import { db } from '../../db'
-import { leaveRequests, overtimeRequests, expenseClaims, quotations, purchaseRequests, purchaseOrders, pos, users, tenants } from '../../db/schema'
+import { leaveRequests, overtimeRequests, expenseClaims, quotations, purchaseRequests, purchaseOrders, users, tenants } from '../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../middleware/auth'
 import { tenantMiddleware, type TenantVariables } from '../../middleware/tenant'
 import { resolveApprovalChain, resolveLevelApproverChain, type ChainApprover } from '../../lib/approvals'
@@ -14,7 +14,7 @@ approvalsRouter.use('*', authMiddleware)
 approvalsRouter.use('*', tenantMiddleware)
 
 type PendingItem = {
-  kind: 'leave' | 'overtime' | 'expense' | 'quotation' | 'pr' | 'po' | 'cpo'
+  kind: 'leave' | 'overtime' | 'expense' | 'quotation' | 'pr' | 'cpo'
   id: string
   requesterId: string
   requesterName: string | null
@@ -92,7 +92,7 @@ approvalsRouter.get('/pending', async (c) => {
     })
     .from(leaveRequests)
     .innerJoin(users, eq(leaveRequests.userId, users.id))
-    .where(and(eq(leaveRequests.tenantId, tenant.tenantId), eq(leaveRequests.status, 'pending')))
+    .where(and(eq(leaveRequests.tenantId, tenant.tenantId), eq(leaveRequests.status, 'pending'), isNull(leaveRequests.deletedAt)))
 
   for (const r of pendingLeaves) {
     await push('leave', {
@@ -116,7 +116,7 @@ approvalsRouter.get('/pending', async (c) => {
     })
     .from(overtimeRequests)
     .innerJoin(users, eq(overtimeRequests.userId, users.id))
-    .where(and(eq(overtimeRequests.tenantId, tenant.tenantId), eq(overtimeRequests.status, 'pending')))
+    .where(and(eq(overtimeRequests.tenantId, tenant.tenantId), eq(overtimeRequests.status, 'pending'), isNull(overtimeRequests.deletedAt)))
 
   for (const r of pendingOvertime) {
     await push('overtime', {
@@ -205,38 +205,6 @@ approvalsRouter.get('/pending', async (c) => {
       requesterId: r.userId,
       requesterName: r.userFullName,
       title: r.title,
-      detail: `Rp ${Number(r.detail).toLocaleString('id-ID')}`,
-      createdAt: r.createdAt,
-      amount: r.amount,
-    })
-  }
-
-  const pendingPOs = await db
-    .select({
-      id: pos.id,
-      userId: pos.createdBy,
-      userFullName: users.fullName,
-      title: pos.poNumber,
-      detail: pos.totalAmount,
-      createdAt: pos.createdAt,
-      amount: pos.totalAmount,
-      status: pos.status,
-    })
-    .from(pos)
-    .innerJoin(users, eq(pos.createdBy, users.id))
-    .where(
-      and(
-        eq(pos.tenantId, tenant.tenantId),
-        eq(pos.status, 'pending_approval'),
-      ),
-    )
-
-  for (const r of pendingPOs) {
-    await push('po', {
-      id: r.id,
-      requesterId: r.userId,
-      requesterName: r.userFullName,
-      title: `PO ${r.title}`,
       detail: `Rp ${Number(r.detail).toLocaleString('id-ID')}`,
       createdAt: r.createdAt,
       amount: r.amount,

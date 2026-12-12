@@ -6,12 +6,14 @@ import { UPLOAD_ROOT } from '../../../lib/uploads'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
+import { platformScopeGuard } from '../../../lib/platform-scope'
 
 type Variables = AuthVariables & TenantVariables
 
 const uploadsRouter = new Hono<{ Variables: Variables }>()
 uploadsRouter.use('*', authMiddleware)
 uploadsRouter.use('*', tenantMiddleware)
+uploadsRouter.use('*', platformScopeGuard('/api/catalog/uploads', (c) => c.json({})))
 uploadsRouter.use('*', requireModuleAccess('catalog:read', 'catalog:write'))
 
 const MAX_BYTES = 5 * 1024 * 1024

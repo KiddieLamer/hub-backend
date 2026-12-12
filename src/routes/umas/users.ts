@@ -3,7 +3,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { eq, or, ilike, and, isNotNull, inArray, count } from 'drizzle-orm'
+import { eq, or, ilike, and, isNotNull, isNull, inArray, count } from 'drizzle-orm'
 import { db } from '../../db'
 import { users, tenantMembers, refreshTokens, tenants } from '../../db/schema'
 import { authMiddleware, type Variables } from '../../middleware/auth'
@@ -662,7 +662,7 @@ usersRouter.get('/:id', async (c) => {
     })
     .from(tenantMembers)
     .innerJoin(tenants, eq(tenantMembers.tenantId, tenants.id))
-    .where(eq(tenantMembers.userId, id))
+    .where(and(eq(tenantMembers.userId, id), isNull(tenantMembers.deletedAt), isNull(tenants.deletedAt)))
 
   return c.json({ user, tenants: memberships })
 })

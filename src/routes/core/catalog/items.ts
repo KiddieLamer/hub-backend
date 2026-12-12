@@ -5,19 +5,24 @@ import { db } from '../../../db'
 import {
   catalogItems, catalogCategories, catalogLocations, catalogItemLocations,
   catalogAmenityGroups, catalogAmenityGroupItems, catalogItemAmenityGroups, catalogAmenities,
-  stockMovements,
+  stockMovements, itemLocationBalances, stockReservations,
 } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
 import { parsePagination, paginated } from '../../../lib/pagination'
+import { platformScopeGuard } from '../../../lib/platform-scope'
 import { validate, getValidated } from '../../../middleware/validate'
+import { applyStockMovement, StockError } from '../../../lib/stock'
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0]
 
 type Variables = AuthVariables & TenantVariables
 
 const catalogItemsRouter = new Hono<{ Variables: Variables }>()
 catalogItemsRouter.use('*', authMiddleware)
 catalogItemsRouter.use('*', tenantMiddleware)
+catalogItemsRouter.use('*', platformScopeGuard('/api/catalog/items', (c) => c.json(paginated('items', [], 0, parsePagination(c)))))
 catalogItemsRouter.use('*', requireModuleAccess('catalog:read', 'catalog:write'))
 
 const createItemSchema = z.object({
@@ -42,21 +47,21 @@ const createItemSchema = z.object({
  * Pastikan semua lokasi yang dipilih masih milik tenant yang sama, lalu
  * tulis ulang relasi item <-> lokasi. Dipakai create & update.
  */
-async function syncItemLocations(tenantId: string, itemId: string, ids: string[]) {
+async function syncItemLocations(tenantId: string, itemId: string, ids: string[], exec: Tx | typeof db = db) {
   const unique = [...new Set(ids)]
   if (unique.length > 0) {
-    const owned = await db
+    const owned = await exec
       .select({ id: catalogLocations.id })
       .from(catalogLocations)
       .where(and(eq(catalogLocations.tenantId, tenantId), inArray(catalogLocations.id, unique)))
     if (owned.length !== unique.length) throw new Error('Lokasi tidak ditemukan untuk tenant ini')
   }
 
-  await db.delete(catalogItemLocations).where(
+  await exec.delete(catalogItemLocations).where(
     and(eq(catalogItemLocations.itemId, itemId), eq(catalogItemLocations.tenantId, tenantId)),
   )
   if (unique.length > 0) {
-    await db.insert(catalogItemLocations).values(
+    await exec.insert(catalogItemLocations).values(
       unique.map((locationId, index) => ({
         tenantId,
         itemId,
@@ -88,20 +93,20 @@ async function locationsForItems(tenantId: string, itemIds: string[]) {
   return map
 }
 
-async function syncItemAmenityGroups(tenantId: string, itemId: string, ids: string[]) {
+async function syncItemAmenityGroups(tenantId: string, itemId: string, ids: string[], exec: Tx | typeof db = db) {
   const unique = [...new Set(ids)]
   if (unique.length > 0) {
-    const owned = await db
+    const owned = await exec
       .select({ id: catalogAmenityGroups.id })
       .from(catalogAmenityGroups)
       .where(and(eq(catalogAmenityGroups.tenantId, tenantId), inArray(catalogAmenityGroups.id, unique)))
     if (owned.length !== unique.length) throw new Error('Group amenity tidak ditemukan untuk tenant ini')
   }
-  await db.delete(catalogItemAmenityGroups).where(
+  await exec.delete(catalogItemAmenityGroups).where(
     and(eq(catalogItemAmenityGroups.itemId, itemId), eq(catalogItemAmenityGroups.tenantId, tenantId)),
   )
   if (unique.length > 0) {
-    await db.insert(catalogItemAmenityGroups).values(
+    await exec.insert(catalogItemAmenityGroups).values(
       unique.map((groupId) => ({ tenantId, itemId, groupId })),
     )
   }
@@ -238,28 +243,28 @@ catalogItemsRouter.post('/', validate(createItemSchema, 'json'), async (c) => {
 
   const { locationIds, amenityGroupIds, images, ...itemBody } = body
   const imageUrls = images ?? (body.imageUrl ? [body.imageUrl] : [])
-  const [item] = await db.insert(catalogItems).values({
-    ...itemBody,
-    tenantId: tenant.tenantId,
-    price: String(body.price),
-    costPrice: String(body.costPrice),
-    imageUrls,
-    imageUrl: imageUrls[0] ?? body.imageUrl ?? null,
-  }).returning()
 
-  if (locationIds) {
-    try {
-      await syncItemLocations(tenant.tenantId, item.id, locationIds)
-    } catch (e) {
-      return c.json({ error: e instanceof Error ? e.message : 'Lokasi tidak valid' }, 400)
+  // Item + relasinya dalam satu transaksi: relasi tidak valid membatalkan item.
+  let item: typeof catalogItems.$inferSelect
+  try {
+    item = await db.transaction(async (tx) => {
+      const [row] = await tx.insert(catalogItems).values({
+        ...itemBody,
+        tenantId: tenant.tenantId,
+        price: String(body.price),
+        costPrice: String(body.costPrice),
+        imageUrls,
+        imageUrl: imageUrls[0] ?? body.imageUrl ?? null,
+      }).returning()
+      if (locationIds) await syncItemLocations(tenant.tenantId, row.id, locationIds, tx)
+      if (amenityGroupIds) await syncItemAmenityGroups(tenant.tenantId, row.id, amenityGroupIds, tx)
+      return row
+    })
+  } catch (e) {
+    if ((e as { code?: string })?.code === '23505') {
+      return c.json({ error: 'Item code already exists in this tenant' }, 409)
     }
-  }
-  if (amenityGroupIds) {
-    try {
-      await syncItemAmenityGroups(tenant.tenantId, item.id, amenityGroupIds)
-    } catch (e) {
-      return c.json({ error: e instanceof Error ? e.message : 'Group amenity tidak valid' }, 400)
-    }
+    return c.json({ error: e instanceof Error ? e.message : 'Item tidak valid' }, 400)
   }
   const [locationMap, groupMap] = await Promise.all([
     locationsForItems(tenant.tenantId, [item.id]),
@@ -285,36 +290,46 @@ catalogItemsRouter.patch('/:id', validate(createItemSchema.partial(), 'json'), a
     if (!category) return c.json({ error: 'Category not found' }, 404)
   }
 
-  const { locationIds, amenityGroupIds, images, ...itemBody } = body
-  const [updated] = await db
-    .update(catalogItems)
-    .set({
-      ...itemBody,
-      price: body.price ? String(body.price) : undefined,
-      costPrice: body.costPrice ? String(body.costPrice) : undefined,
-      ...(images !== undefined
-        ? { imageUrls: images, imageUrl: images[0] ?? null }
-        : {}),
-      updatedAt: new Date(),
-    })
-    .where(and(eq(catalogItems.id, id), eq(catalogItems.tenantId, tenant.tenantId)))
-    .returning()
-
-  if (!updated) return c.json({ error: 'Item not found' }, 404)
-
-  if (locationIds) {
-    try {
-      await syncItemLocations(tenant.tenantId, id, locationIds)
-    } catch (e) {
-      return c.json({ error: e instanceof Error ? e.message : 'Lokasi tidak valid' }, 400)
-    }
+  const existing = await db.query.catalogItems.findFirst({
+    where: and(eq(catalogItems.id, id), eq(catalogItems.tenantId, tenant.tenantId)),
+    columns: { id: true, stockQuantity: true },
+  })
+  if (!existing) return c.json({ error: 'Item not found' }, 404)
+  // Saldo stok hanya boleh berubah lewat jalur penyesuaian stok (movement tercatat);
+  // nilai yang sama dengan saldo saat ini (form edit mengirim ulang) diabaikan.
+  if (body.stockQuantity !== undefined && body.stockQuantity !== existing.stockQuantity) {
+    return c.json({ error: 'Stok hanya dapat diubah lewat penyesuaian stok' }, 400)
   }
-  if (amenityGroupIds) {
-    try {
-      await syncItemAmenityGroups(tenant.tenantId, id, amenityGroupIds)
-    } catch (e) {
-      return c.json({ error: e instanceof Error ? e.message : 'Group amenity tidak valid' }, 400)
+
+  const { locationIds, amenityGroupIds, images, stockQuantity: _ignoredStock, ...itemBody } = body
+  void _ignoredStock
+
+  let updated: typeof catalogItems.$inferSelect
+  try {
+    updated = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .update(catalogItems)
+        .set({
+          ...itemBody,
+          price: body.price ? String(body.price) : undefined,
+          costPrice: body.costPrice ? String(body.costPrice) : undefined,
+          ...(images !== undefined
+            ? { imageUrls: images, imageUrl: images[0] ?? null }
+            : {}),
+          updatedAt: new Date(),
+        })
+        .where(and(eq(catalogItems.id, id), eq(catalogItems.tenantId, tenant.tenantId)))
+        .returning()
+      if (!row) throw new Error('Item not found')
+      if (locationIds) await syncItemLocations(tenant.tenantId, id, locationIds, tx)
+      if (amenityGroupIds) await syncItemAmenityGroups(tenant.tenantId, id, amenityGroupIds, tx)
+      return row
+    })
+  } catch (e) {
+    if ((e as { code?: string })?.code === '23505') {
+      return c.json({ error: 'Item code already exists in this tenant' }, 409)
     }
+    return c.json({ error: e instanceof Error ? e.message : 'Item tidak valid' }, 400)
   }
   const [locationMap, groupMap] = await Promise.all([
     locationsForItems(tenant.tenantId, [id]),
@@ -337,44 +352,90 @@ catalogItemsRouter.patch('/:id', validate(createItemSchema.partial(), 'json'), a
 const adjustStockSchema = z.object({
   quantity: z.number().int().positive(),
   action: z.enum(['add', 'subtract']),
+  locationId: z.string().uuid().nullable().optional(),
 })
 
-// Update stock
+// Update stock — lewat service stok tunggal (terkunci, movement bertanda).
 catalogItemsRouter.post('/:id/stock', validate(adjustStockSchema, 'json'), async (c) => {
   const tenant = c.get('tenant')
+  const authUser = c.get('user')
   const { id } = c.req.param()
-  const { quantity, action } = getValidated<typeof adjustStockSchema>(c, 'json')!
+  const { quantity, action, locationId } = getValidated<typeof adjustStockSchema>(c, 'json')!
+
+  try {
+    await db.transaction(async (tx) => {
+      await applyStockMovement(tx, tenant.tenantId, {
+        itemId: id,
+        delta: action === 'add' ? quantity : -quantity,
+        locationId: locationId ?? null,
+        movementType: 'adjustment_opname',
+        performedBy: authUser.id,
+        notes: `Penyesuaian stok katalog (${action})`,
+      })
+    })
+  } catch (err) {
+    if (err instanceof StockError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
+
+  const updated = await db.query.catalogItems.findFirst({
+    where: and(eq(catalogItems.id, id), eq(catalogItems.tenantId, tenant.tenantId)),
+  })
+  if (!updated) return c.json({ error: 'Item not found' }, 404)
+  return c.json({ item: updated })
+})
+
+// Saldo per lokasi + reservasi aktif untuk satu item (P2-catalog).
+catalogItemsRouter.get('/:id/stock-locations', async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
 
   const item = await db.query.catalogItems.findFirst({
     where: and(eq(catalogItems.id, id), eq(catalogItems.tenantId, tenant.tenantId)),
+    columns: { id: true, stockQuantity: true },
   })
-
   if (!item) return c.json({ error: 'Item not found' }, 404)
-  if (!item.isTrackInventory) return c.json({ error: 'Item does not track inventory' }, 400)
 
-  const currentStock = item.stockQuantity
-  const newStock = action === 'add' ? currentStock + quantity : currentStock - quantity
+  const [balanceRows, reservationRows] = await Promise.all([
+    db
+      .select({ locationId: itemLocationBalances.locationId, quantity: itemLocationBalances.quantity, locationName: catalogLocations.name })
+      .from(itemLocationBalances)
+      .innerJoin(catalogLocations, eq(itemLocationBalances.locationId, catalogLocations.id))
+      .where(and(eq(itemLocationBalances.tenantId, tenant.tenantId), eq(itemLocationBalances.itemId, id))),
+    db.query.stockReservations.findMany({
+      where: and(eq(stockReservations.tenantId, tenant.tenantId), eq(stockReservations.itemId, id), eq(stockReservations.status, 'active')),
+      columns: { locationId: true, quantity: true },
+    }),
+  ])
 
-  if (newStock < 0) return c.json({ error: 'Insufficient stock' }, 400)
+  const reservedByLocation = new Map<string, number>()
+  let reservedTotal = 0
+  for (const r of reservationRows) {
+    reservedTotal += r.quantity
+    if (r.locationId) reservedByLocation.set(r.locationId, (reservedByLocation.get(r.locationId) ?? 0) + r.quantity)
+  }
 
-  const [updated] = await db
-    .update(catalogItems)
-    .set({ stockQuantity: newStock, updatedAt: new Date() })
-    .where(eq(catalogItems.id, id))
-    .returning()
-
-  // Jurnal stok wajib — jalur ini dulu tidak menulis stock_movements.
-  await db.insert(stockMovements).values({
-    catalogItemId: id,
-    movementType: 'adjustment_opname',
-    quantity,
-    stockBefore: currentStock,
-    stockAfter: newStock,
-    performedBy: c.get('user').id,
-    notes: `Penyesuaian stok katalog (${action})`,
+  const balances = balanceRows.map((b) => {
+    const reservedQuantity = reservedByLocation.get(b.locationId) ?? 0
+    return {
+      locationId: b.locationId,
+      locationName: b.locationName,
+      quantity: b.quantity,
+      reservedQuantity,
+      availableQuantity: b.quantity - reservedQuantity,
+    }
   })
+  const allocatedQuantity = balances.reduce((s, b) => s + b.quantity, 0)
 
-  return c.json({ item: updated })
+  return c.json({
+    itemId: id,
+    stockQuantity: item.stockQuantity,
+    allocatedQuantity,
+    unallocatedQuantity: item.stockQuantity - allocatedQuantity,
+    reservedQuantity: reservedTotal,
+    availableQuantity: item.stockQuantity - reservedTotal,
+    balances,
+  })
 })
 
 // Delete item

@@ -58,6 +58,10 @@ const updateTenantSchema = z.object({
   xUrl: z.string().url().optional().nullable(),
   threadsUrl: z.string().url().optional().nullable(),
   approvalThreshold: z.number().int().min(0).optional(),
+  fiscalYearStartMonth: z.number().int().min(1).max(12).optional(),
+  // Vertikal tenant = category existing (template role/posisi); lihat
+  // docs/ranpo-hub-wave-d-flow.md P2-d (bukan kolom vertical_code baru).
+  category: z.enum(TENANT_CATEGORIES).optional(),
 })
 
 tenantsRouter.use('*', authMiddleware)

@@ -10,6 +10,7 @@ export const payrollItems = pgTable('payroll_items', {
   itemName: varchar('item_name', { length: 100 }).notNull(),
   amount: decimal('amount', { precision: 15, scale: 2 }).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
+  deletedAt: timestamp('deleted_at'),
 })
 
 export type PayrollItem = typeof payrollItems.$inferSelect

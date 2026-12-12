@@ -3,9 +3,10 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { eq, and, isNull, SQL, ilike, count } from 'drizzle-orm'
+import { eq, and, isNull, SQL, ilike, count, sql } from 'drizzle-orm'
 import { db } from '../../db'
-import { assets, assetLogs, assetMaintenances } from '../../db/schema'
+import { assets, assetLogs, assetMaintenances, tenantMembers } from '../../db/schema'
+import { recordAuditTx } from '../../lib/audit'
 import { authMiddleware, type Variables as AuthVariables } from '../../middleware/auth'
 import { requireModuleAccess } from '../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../middleware/tenant'
@@ -18,7 +19,51 @@ type Variables = AuthVariables & TenantVariables
 const assetsRouter = new Hono<{ Variables: Variables }>()
 assetsRouter.use('*', authMiddleware)
 assetsRouter.use('*', tenantMiddleware)
+assetsRouter.use('*', async (c, next) => {
+  const t = c.get('tenant')
+  if (t?.tenantId === '*') {
+    if (c.req.method !== 'GET') return c.json({ error: 'Tenant context required' }, 400)
+    c.set('tenant', { ...t, tenantId: '00000000-0000-0000-0000-000000000000' })
+  }
+  await next()
+})
 assetsRouter.use('*', requireModuleAccess('assets:read', 'assets:write'))
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+class AssetError extends Error {
+  status: 404 | 409
+  constructor(status: 404 | 409, message: string) { super(message); this.status = status }
+}
+
+function auditMeta(c: any) {
+  return { ipAddress: c.req.header('x-forwarded-for') || c.req.header('x-real-ip') || null, userAgent: c.req.header('user-agent') || null }
+}
+
+type LockedAsset = { id: string; status: string; assignedTo: string | null; assetCode: string }
+
+async function lockAsset(tx: Tx, tenantId: string, id: string): Promise<LockedAsset | null> {
+  const rows = await tx.execute(sql`
+    select id, status, assigned_to, asset_code from assets
+    where id = ${id} and tenant_id = ${tenantId} and deleted_at is null
+    for update
+  `)
+  const r = (rows as unknown as Array<Record<string, unknown>>)[0] as Record<string, unknown> | undefined
+  if (!r) return null
+  return {
+    id: String(r.id), status: String(r.status),
+    assignedTo: (r.assigned_to as string | null) ?? null,
+    assetCode: String(r.asset_code),
+  }
+}
+
+async function assertMember(tx: Tx, tenantId: string, userId: string) {
+  const m = await tx.query.tenantMembers.findFirst({
+    where: and(eq(tenantMembers.tenantId, tenantId), eq(tenantMembers.userId, userId)),
+    columns: { userId: true },
+  })
+  if (!m) throw new AssetError(404, 'User not found in this tenant')
+}
 
 const createAssetSchema = z.object({
   assetCode: z.string().min(1).max(100),
@@ -120,7 +165,7 @@ assetsRouter.get('/:id', validate(idParamSchema, 'param'), async (c) => {
   const { id } = getValidated<typeof idParamSchema>(c, 'param')!
 
   const asset = await db.query.assets.findFirst({
-    where: and(eq(assets.id, id), eq(assets.tenantId, tenant.tenantId)),
+    where: and(eq(assets.id, id), eq(assets.tenantId, tenant.tenantId), isNull(assets.deletedAt)),
   })
 
   if (!asset) {
@@ -129,13 +174,13 @@ assetsRouter.get('/:id', validate(idParamSchema, 'param'), async (c) => {
 
   // Get asset logs
   const logs = await db.query.assetLogs.findMany({
-    where: eq(assetLogs.assetId, id),
+    where: and(eq(assetLogs.assetId, id), eq(assetLogs.tenantId, tenant.tenantId)),
     orderBy: (fields, { desc }) => [desc(fields.actionDate)],
   })
 
   // Get asset maintenances
   const maintenances = await db.query.assetMaintenances.findMany({
-    where: eq(assetMaintenances.assetId, id),
+    where: and(eq(assetMaintenances.assetId, id), eq(assetMaintenances.tenantId, tenant.tenantId)),
     orderBy: (fields, { desc }) => [desc(fields.maintenanceDate)],
   })
 
@@ -167,13 +212,24 @@ assetsRouter.post('/', validate(createAssetSchema, 'json'), async (c) => {
   const tenant = c.get('tenant')
   const body = getValidated<typeof createAssetSchema>(c, 'json')!
 
-  const [asset] = await db.insert(assets).values({
-    ...body,
-    tenantId: tenant.tenantId,
-    purchaseCost: body.purchaseCost ? String(body.purchaseCost) : null,
-  }).returning()
-
-  return c.json({ asset }, 201)
+  try {
+    const asset = await db.transaction(async (tx) => {
+      if (body.assignedTo) await assertMember(tx, tenant.tenantId, body.assignedTo)
+      const [row] = await tx.insert(assets).values({
+        ...body,
+        tenantId: tenant.tenantId,
+        purchaseCost: body.purchaseCost ? String(body.purchaseCost) : null,
+      }).returning()
+      return row
+    })
+    return c.json({ asset }, 201)
+  } catch (e) {
+    if (e instanceof AssetError) return c.json({ error: e.message }, e.status)
+    if ((e as { code?: string })?.code === '23505') {
+      return c.json({ error: 'Kode asset atau nomor seri sudah dipakai di tenant ini' }, 409)
+    }
+    throw e
+  }
 })
 
 // Update asset
@@ -189,7 +245,7 @@ assetsRouter.patch('/:id', validate(idParamSchema, 'param'), validate(createAsse
       purchaseCost: body.purchaseCost ? String(body.purchaseCost) : undefined,
       updatedAt: new Date(),
     })
-    .where(and(eq(assets.id, id), eq(assets.tenantId, tenant.tenantId)))
+    .where(and(eq(assets.id, id), eq(assets.tenantId, tenant.tenantId), isNull(assets.deletedAt)))
     .returning()
 
   if (!updated) {
@@ -202,107 +258,137 @@ assetsRouter.patch('/:id', validate(idParamSchema, 'param'), validate(createAsse
 // Handover asset
 assetsRouter.post('/:id/handover', validate(idParamSchema, 'param'), validate(handoverSchema, 'json'), async (c) => {
   const tenant = c.get('tenant')
+  const authUser = c.get('user')
   const { id } = getValidated<typeof idParamSchema>(c, 'param')!
   const body = getValidated<typeof handoverSchema>(c, 'json')!
 
-  const asset = await db.query.assets.findFirst({
-    where: and(eq(assets.id, id), eq(assets.tenantId, tenant.tenantId)),
-  })
+  try {
+    const updated = await db.transaction(async (tx) => {
+      const asset = await lockAsset(tx, tenant.tenantId, id)
+      if (!asset) throw new AssetError(404, 'Asset not found')
+      if (!['available', 'in_use'].includes(asset.status)) {
+        throw new AssetError(409, `Asset berstatus ${asset.status} tidak dapat diserahkan`)
+      }
+      await assertMember(tx, tenant.tenantId, body.newUserId)
 
-  if (!asset) {
-    return c.json({ error: 'Asset not found' }, 404)
-  }
+      await tx.insert(assetLogs).values({
+        tenantId: tenant.tenantId,
+        assetId: id,
+        previousUserId: asset.assignedTo,
+        newUserId: body.newUserId,
+        action: 'handover',
+        notes: body.notes,
+      })
 
-  // Create log
-  await db.insert(assetLogs).values({
-    assetId: id,
-    previousUserId: asset.assignedTo,
-    newUserId: body.newUserId,
-    action: 'handover',
-    notes: body.notes,
-  })
-
-  // Update asset
-  const [updated] = await db
-    .update(assets)
-    .set({
-      assignedTo: body.newUserId,
-      status: 'in_use',
-      assignedAt: new Date(),
-      updatedAt: new Date(),
+      const [out] = await tx.update(assets)
+        .set({
+          assignedTo: body.newUserId,
+          status: 'in_use',
+          assignedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(eq(assets.id, id))
+        .returning()
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'asset.handover', module: 'assets', recordId: id,
+        oldValues: { status: asset.status, assignedTo: asset.assignedTo },
+        newValues: { status: 'in_use', assignedTo: body.newUserId },
+      }, auditMeta(c))
+      return out
     })
-    .where(and(eq(assets.id, id), eq(assets.tenantId, tenant.tenantId)))
-    .returning()
-
-  return c.json({ asset: updated })
+    return c.json({ asset: updated })
+  } catch (e) {
+    if (e instanceof AssetError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
 })
 
 // Return asset
 assetsRouter.post('/:id/return', validate(idParamSchema, 'param'), async (c) => {
   const tenant = c.get('tenant')
+  const authUser = c.get('user')
   const { id } = getValidated<typeof idParamSchema>(c, 'param')!
 
-  const asset = await db.query.assets.findFirst({
-    where: and(eq(assets.id, id), eq(assets.tenantId, tenant.tenantId)),
-  })
+  try {
+    const updated = await db.transaction(async (tx) => {
+      const asset = await lockAsset(tx, tenant.tenantId, id)
+      if (!asset) throw new AssetError(404, 'Asset not found')
+      if (!['in_use', 'under_maintenance'].includes(asset.status)) {
+        throw new AssetError(409, `Asset berstatus ${asset.status} tidak dapat dikembalikan`)
+      }
 
-  if (!asset) {
-    return c.json({ error: 'Asset not found' }, 404)
-  }
+      await tx.insert(assetLogs).values({
+        tenantId: tenant.tenantId,
+        assetId: id,
+        previousUserId: asset.assignedTo,
+        newUserId: null,
+        action: 'return',
+        notes: 'Asset returned',
+      })
 
-  // Create log
-  await db.insert(assetLogs).values({
-    assetId: id,
-    previousUserId: asset.assignedTo,
-    newUserId: null,
-    action: 'return',
-    notes: 'Asset returned',
-  })
-
-  // Update asset
-  const [updated] = await db
-    .update(assets)
-    .set({
-      assignedTo: null,
-      status: 'available',
-      assignedAt: null,
-      updatedAt: new Date(),
+      const [out] = await tx.update(assets)
+        .set({
+          assignedTo: null,
+          status: 'available',
+          assignedAt: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(assets.id, id))
+        .returning()
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'asset.return', module: 'assets', recordId: id,
+        oldValues: { status: asset.status, assignedTo: asset.assignedTo },
+        newValues: { status: 'available', assignedTo: null },
+      }, auditMeta(c))
+      return out
     })
-    .where(and(eq(assets.id, id), eq(assets.tenantId, tenant.tenantId)))
-    .returning()
-
-  return c.json({ asset: updated })
+    return c.json({ asset: updated })
+  } catch (e) {
+    if (e instanceof AssetError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
 })
 
 // Report maintenance
 assetsRouter.post('/:id/maintenance', validate(idParamSchema, 'param'), validate(maintenanceSchema, 'json'), async (c) => {
   const tenant = c.get('tenant')
+  const authUser = c.get('user')
   const { id } = getValidated<typeof idParamSchema>(c, 'param')!
   const body = getValidated<typeof maintenanceSchema>(c, 'json')!
 
-  const asset = await db.query.assets.findFirst({
-    where: and(eq(assets.id, id), eq(assets.tenantId, tenant.tenantId)),
-  })
+  try {
+    const maintenance = await db.transaction(async (tx) => {
+      const asset = await lockAsset(tx, tenant.tenantId, id)
+      if (!asset) throw new AssetError(404, 'Asset not found')
+      if (!['available', 'in_use'].includes(asset.status)) {
+        throw new AssetError(409, `Asset berstatus ${asset.status} tidak dapat masuk maintenance`)
+      }
 
-  if (!asset) {
-    return c.json({ error: 'Asset not found' }, 404)
+      const [row] = await tx.insert(assetMaintenances).values({
+        tenantId: tenant.tenantId,
+        assetId: id,
+        maintenanceDate: body.maintenanceDate,
+        cost: String(body.cost),
+        vendorName: body.vendorName,
+        description: body.description,
+      }).returning()
+
+      await tx.update(assets)
+        .set({ status: 'under_maintenance', updatedAt: new Date() })
+        .where(eq(assets.id, id))
+
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'asset.maintenance', module: 'assets', recordId: id,
+        oldValues: { status: asset.status },
+        newValues: { status: 'under_maintenance', maintenanceId: row.id, cost: String(body.cost) },
+      }, auditMeta(c))
+      return row
+    })
+    return c.json({ maintenance }, 201)
+  } catch (e) {
+    if (e instanceof AssetError) return c.json({ error: e.message }, e.status)
+    throw e
   }
-
-  const [maintenance] = await db.insert(assetMaintenances).values({
-    assetId: id,
-    maintenanceDate: body.maintenanceDate,
-    cost: String(body.cost),
-    vendorName: body.vendorName,
-    description: body.description,
-  }).returning()
-
-  // Update asset status
-  await db
-    .update(assets)
-    .set({ status: 'under_maintenance', updatedAt: new Date() })
-    .where(eq(assets.id, id))
-
-  return c.json({ maintenance }, 201)
 })
 
 // Get maintenance history
@@ -311,7 +397,7 @@ assetsRouter.get('/:id/maintenances', validate(idParamSchema, 'param'), async (c
   const { id } = getValidated<typeof idParamSchema>(c, 'param')!
 
   const asset = await db.query.assets.findFirst({
-    where: and(eq(assets.id, id), eq(assets.tenantId, tenant.tenantId)),
+    where: and(eq(assets.id, id), eq(assets.tenantId, tenant.tenantId), isNull(assets.deletedAt)),
   })
 
   if (!asset) {
@@ -319,7 +405,7 @@ assetsRouter.get('/:id/maintenances', validate(idParamSchema, 'param'), async (c
   }
 
   const maintenances = await db.query.assetMaintenances.findMany({
-    where: eq(assetMaintenances.assetId, id),
+    where: and(eq(assetMaintenances.assetId, id), eq(assetMaintenances.tenantId, tenant.tenantId)),
     orderBy: (fields, { desc }) => [desc(fields.maintenanceDate)],
   })
 
@@ -332,7 +418,7 @@ assetsRouter.get('/:id/logs', validate(idParamSchema, 'param'), async (c) => {
   const { id } = getValidated<typeof idParamSchema>(c, 'param')!
 
   const asset = await db.query.assets.findFirst({
-    where: and(eq(assets.id, id), eq(assets.tenantId, tenant.tenantId)),
+    where: and(eq(assets.id, id), eq(assets.tenantId, tenant.tenantId), isNull(assets.deletedAt)),
   })
 
   if (!asset) {
@@ -340,7 +426,7 @@ assetsRouter.get('/:id/logs', validate(idParamSchema, 'param'), async (c) => {
   }
 
   const logs = await db.query.assetLogs.findMany({
-    where: eq(assetLogs.assetId, id),
+    where: and(eq(assetLogs.assetId, id), eq(assetLogs.tenantId, tenant.tenantId)),
     orderBy: (fields, { desc }) => [desc(fields.actionDate)],
   })
 
@@ -355,7 +441,7 @@ assetsRouter.delete('/:id', validate(idParamSchema, 'param'), async (c) => {
   const [deleted] = await db
     .update(assets)
     .set({ deletedAt: new Date(), updatedAt: new Date() })
-    .where(and(eq(assets.id, id), eq(assets.tenantId, tenant.tenantId)))
+    .where(and(eq(assets.id, id), eq(assets.tenantId, tenant.tenantId), isNull(assets.deletedAt)))
     .returning()
 
   if (!deleted) {

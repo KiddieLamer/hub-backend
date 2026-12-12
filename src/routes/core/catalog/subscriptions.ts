@@ -1,12 +1,13 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { eq, and, SQL, ilike, count } from 'drizzle-orm'
+import { eq, and, SQL, ilike, count, isNull } from 'drizzle-orm'
 import { db } from '../../../db'
 import { clientSubscriptions, clientQuotaBalances, clients, catalogItems } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
 import { parsePagination, paginated } from '../../../lib/pagination'
+import { platformScopeGuard } from '../../../lib/platform-scope'
 import { validate, getValidated } from '../../../middleware/validate'
 
 type Variables = AuthVariables & TenantVariables
@@ -14,6 +15,7 @@ type Variables = AuthVariables & TenantVariables
 const subscriptionsRouter = new Hono<{ Variables: Variables }>()
 subscriptionsRouter.use('*', authMiddleware)
 subscriptionsRouter.use('*', tenantMiddleware)
+subscriptionsRouter.use('*', platformScopeGuard('/api/catalog/subscriptions', (c) => c.json(paginated('subscriptions', [], 0, parsePagination(c)))))
 subscriptionsRouter.use('*', requireModuleAccess('catalog:read', 'catalog:write'))
 
 const createSubscriptionSchema = z.object({
@@ -104,7 +106,7 @@ subscriptionsRouter.post('/', validate(createSubscriptionSchema, 'json'), async 
 
   // Tenant scoping: semua referensi harus milik tenant yang sedang aktif.
   const client = await db.query.clients.findFirst({
-    where: and(eq(clients.id, body.clientId), eq(clients.tenantId, tenant.tenantId)),
+    where: and(eq(clients.id, body.clientId), eq(clients.tenantId, tenant.tenantId), isNull(clients.deletedAt)),
     columns: { id: true },
   })
   if (!client) return c.json({ error: 'Client not found' }, 404)
@@ -154,7 +156,7 @@ subscriptionsRouter.patch('/:id', validate(createSubscriptionSchema.partial(), '
 
   if (body.clientId) {
     const client = await db.query.clients.findFirst({
-      where: and(eq(clients.id, body.clientId), eq(clients.tenantId, tenant.tenantId)),
+      where: and(eq(clients.id, body.clientId), eq(clients.tenantId, tenant.tenantId), isNull(clients.deletedAt)),
       columns: { id: true },
     })
     if (!client) return c.json({ error: 'Client not found' }, 404)

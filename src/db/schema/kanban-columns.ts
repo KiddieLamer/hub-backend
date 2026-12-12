@@ -1,5 +1,6 @@
-import { pgTable, uuid, varchar, integer } from 'drizzle-orm/pg-core'
+import { pgTable, uuid, varchar, integer, timestamp } from 'drizzle-orm/pg-core'
 import { projects } from './projects'
+import { tenants } from './tenants'
 
 export const kanbanColumns = pgTable('kanban_columns', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -7,6 +8,8 @@ export const kanbanColumns = pgTable('kanban_columns', {
   name: varchar('name', { length: 100 }).notNull(),
   position: integer('position').notNull(),
   colorCode: varchar('color_code', { length: 20 }).default('#6B7280').notNull(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  deletedAt: timestamp('deleted_at'),
 })
 
 export type KanbanColumn = typeof kanbanColumns.$inferSelect

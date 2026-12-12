@@ -43,6 +43,34 @@ export async function recordAuditRow(
   }
 }
 
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+/**
+ * Varian transaksional (Gelombang B): insert audit memakai transaksi pemicu
+ * yang sama — mutasi gagal ikut rollback, audit tidak pernah yatim. Error
+ * TIDAK ditelan (berbeda dari recordAudit best-effort) agar pemanggil di
+ * dalam tx benar-benar abort.
+ */
+export async function recordAuditTx(
+  tx: Tx,
+  tenantId: string,
+  userId: string | null,
+  entry: AuditEntry,
+  meta?: { ipAddress?: string | null; userAgent?: string | null },
+): Promise<void> {
+  await tx.insert(systemAuditLogs).values({
+    tenantId,
+    userId,
+    action: entry.action,
+    module: entry.module,
+    recordId: entry.recordId ?? null,
+    ipAddress: meta?.ipAddress ?? null,
+    userAgent: meta?.userAgent ?? null,
+    oldValues: entry.oldValues ? JSON.stringify(entry.oldValues) : null,
+    newValues: entry.newValues ? JSON.stringify(entry.newValues) : null,
+  })
+}
+
 /**
  * Record a sensitive mutation into `system_audit_logs`.
  *

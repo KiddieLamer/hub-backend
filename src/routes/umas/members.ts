@@ -1,13 +1,13 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { eq, and, or, ilike, count, desc } from 'drizzle-orm'
+import { eq, and, or, ilike, count, desc, isNull, sql } from 'drizzle-orm'
 import { notDeletedUser } from '../../lib/user-scope'
 import { db } from '../../db'
 import { tenantMembers, users, tenants, positions, roles, userRoles, rolePermissions, permissions } from '../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../middleware/auth'
 import { tenantMiddleware, type TenantVariables } from '../../middleware/tenant'
 import { parsePagination, paginated } from '../../lib/pagination'
-import { recordAudit } from '../../lib/audit'
+import { recordAudit, recordAuditTx } from '../../lib/audit'
 import { validate, getValidated } from '../../middleware/validate'
 import { redactMemberPii } from '../../lib/member-pii'
 
@@ -17,6 +17,20 @@ const membersRouter = new Hono<{ Variables: Variables }>()
 
 membersRouter.use('*', authMiddleware)
 membersRouter.use('*', tenantMiddleware)
+membersRouter.use('*', async (c, next) => {
+  const t = c.get('tenant')
+  if (t?.tenantId === '*') {
+    if (c.req.method !== 'GET') return c.json({ error: 'Tenant context required' }, 400)
+    c.set('tenant', { ...t, tenantId: '00000000-0000-0000-0000-000000000000' })
+  }
+  await next()
+})
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+function auditMeta(c: any) {
+  return { ipAddress: c.req.header('x-forwarded-for') || c.req.header('x-real-ip') || null, userAgent: c.req.header('user-agent') || null }
+}
 
 const updateJobTitleSchema = z.object({
   jobTitle: z.string().max(255).nullable(),
@@ -39,13 +53,13 @@ const updateMemberPositionSchema = z.object({
 
 // Idempotent helper: grant an RBAC role to a user within one tenant.
 // Only applies when the role itself belongs to that tenant.
-async function grantTenantRole(userId: string, roleId: string, tenantId: string) {
-  const role = await db.query.roles.findFirst({
+async function grantTenantRole(userId: string, roleId: string, tenantId: string, exec: Tx | typeof db = db) {
+  const role = await exec.query.roles.findFirst({
     where: and(eq(roles.id, roleId), eq(roles.tenantId, tenantId)),
   })
   if (!role) return
 
-  const existing = await db.query.userRoles.findFirst({
+  const existing = await exec.query.userRoles.findFirst({
     where: and(
       eq(userRoles.userId, userId),
       eq(userRoles.roleId, roleId),
@@ -53,7 +67,7 @@ async function grantTenantRole(userId: string, roleId: string, tenantId: string)
     ),
   })
   if (!existing) {
-    await db.insert(userRoles).values({ userId, roleId, tenantId })
+    await exec.insert(userRoles).values({ userId, roleId, tenantId })
   }
 }
 
@@ -99,11 +113,11 @@ membersRouter.get('/', async (c) => {
       })
       .from(tenantMembers)
       .innerJoin(users, eq(tenantMembers.userId, users.id))
-      .leftJoin(positions, eq(tenantMembers.positionId, positions.id))
+      .leftJoin(positions, and(eq(tenantMembers.positionId, positions.id), isNull(positions.deletedAt)))
 
   // Sembunyikan user yang sudah dihapus (soft delete) — membership lama
   // tidak ikut terhapus saat user di-delete, jangan tampilkan sebagai ghost.
-  const conditions = [eq(tenantMembers.tenantId, tenant.tenantId), notDeletedUser]
+  const conditions = [eq(tenantMembers.tenantId, tenant.tenantId), notDeletedUser, isNull(tenantMembers.deletedAt)]
   if (search) {
     const term = `%${search.replace(/[%_\\]/g, '\\$&')}%`
     conditions.push(or(ilike(users.fullName, term), ilike(users.email, term))!)
@@ -144,7 +158,8 @@ membersRouter.get('/me', async (c) => {
   const membership = await db.query.tenantMembers.findFirst({
     where: and(
       eq(tenantMembers.userId, authUser.id),
-      eq(tenantMembers.tenantId, tenant.tenantId)
+      eq(tenantMembers.tenantId, tenant.tenantId),
+      isNull(tenantMembers.deletedAt),
     ),
   })
 
@@ -159,7 +174,7 @@ membersRouter.get('/me', async (c) => {
     .innerJoin(roles, eq(userRoles.roleId, roles.id))
     .innerJoin(rolePermissions, eq(rolePermissions.roleId, roles.id))
     .innerJoin(permissions, eq(rolePermissions.permissionId, permissions.id))
-    .where(and(eq(userRoles.userId, authUser.id), eq(userRoles.tenantId, tenant.tenantId)))
+    .where(and(eq(userRoles.userId, authUser.id), eq(userRoles.tenantId, tenant.tenantId), isNull(roles.deletedAt)))
 
   return c.json({
     membership,
@@ -169,6 +184,7 @@ membersRouter.get('/me', async (c) => {
 
 membersRouter.post('/', validate(addMemberSchema, 'json'), async (c) => {
   const tenant = c.get('tenant')
+  const authUser = c.get('user')
   if (!['owner', 'admin', 'hub-admin'].includes(tenant.tenantRole)) {
     return c.json({ error: 'Insufficient permissions' }, 403)
   }
@@ -193,6 +209,7 @@ membersRouter.post('/', validate(addMemberSchema, 'json'), async (c) => {
     where: and(
       eq(tenantMembers.userId, body.userId),
       eq(tenantMembers.tenantId, tenant.tenantId),
+      isNull(tenantMembers.deletedAt),
     ),
   })
   if (existing) {
@@ -205,7 +222,7 @@ membersRouter.post('/', validate(addMemberSchema, 'json'), async (c) => {
     const [{ total }] = await db
       .select({ total: count() })
       .from(tenantMembers)
-      .where(eq(tenantMembers.tenantId, tenant.tenantId))
+      .where(and(eq(tenantMembers.tenantId, tenant.tenantId), isNull(tenantMembers.deletedAt)))
 
     const cap = tenantExists.maxUsers ?? 5
     if (Number(total) >= cap) {
@@ -219,7 +236,7 @@ membersRouter.post('/', validate(addMemberSchema, 'json'), async (c) => {
   let position: { id: string; defaultRoleId: string | null } | undefined
   if (body.positionId) {
     const found = await db.query.positions.findFirst({
-      where: and(eq(positions.id, body.positionId), eq(positions.tenantId, tenant.tenantId)),
+      where: and(eq(positions.id, body.positionId), eq(positions.tenantId, tenant.tenantId), isNull(positions.deletedAt)),
     })
     if (!found) {
       return c.json({ error: 'Position not found in this tenant' }, 404)
@@ -227,46 +244,38 @@ membersRouter.post('/', validate(addMemberSchema, 'json'), async (c) => {
     position = found
   }
 
-  const [member] = await db
-    .insert(tenantMembers)
-    .values({
+  const member = await db.transaction(async (tx) => {
+    const [row] = await tx.insert(tenantMembers).values({
       userId: body.userId,
       tenantId: tenant.tenantId,
       role: body.role,
       jobTitle: body.jobTitle ?? null,
       positionId: position?.id ?? null,
+    }).returning()
+
+    if (position?.defaultRoleId) {
+      await grantTenantRole(body.userId, position.defaultRoleId, tenant.tenantId, tx)
+    }
+
+    const staffRole = await tx.query.roles.findFirst({
+      where: and(eq(roles.tenantId, tenant.tenantId), eq(roles.name, 'Staff'), isNull(roles.deletedAt)),
+      columns: { id: true },
     })
-    .returning()
+    if (staffRole) {
+      await grantTenantRole(body.userId, staffRole.id, tenant.tenantId, tx)
+    }
 
-  // Auto-grant the position's default RBAC role, if any.
-  if (position?.defaultRoleId) {
-    await grantTenantRole(body.userId, position.defaultRoleId, tenant.tenantId)
-  }
+    if (!user.currentTenantId) {
+      await tx.update(users).set({ currentTenantId: tenant.tenantId }).where(eq(users.id, body.userId))
+    }
 
-  // Paritas dengan backfill RBAC: member baru otomatis dapat role Staff
-  // default tenant supaya permission-nya tidak kosong (tanpa ini member
-  // yang ditambahkan SETELAH migrasi backfill tidak punya akses modul
-  // apapun — 403 bahkan untuk read).
-  const staffRole = await db.query.roles.findFirst({
-    where: and(eq(roles.tenantId, tenant.tenantId), eq(roles.name, 'Staff')),
-    columns: { id: true },
-  })
-  if (staffRole) {
-    await grantTenantRole(body.userId, staffRole.id, tenant.tenantId)
-  }
-
-  // Auto-set the target's active tenant when they don't have one yet.
-  // Without this, GET /api/tenants/current keeps returning 400 for newly
-  // invited users until someone manually updates users.current_tenant_id.
-  if (!user.currentTenantId) {
-    await db.update(users).set({ currentTenantId: tenant.tenantId }).where(eq(users.id, body.userId))
-  }
-
-  await recordAudit(c, tenant.tenantId, {
-    action: 'member.add',
-    module: 'umas',
-    recordId: member.userId,
-    newValues: { role: member.role, jobTitle: member.jobTitle, positionId: member.positionId },
+    await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+      action: 'member.add',
+      module: 'umas',
+      recordId: row.userId,
+      newValues: { role: row.role, jobTitle: row.jobTitle, positionId: row.positionId },
+    }, auditMeta(c))
+    return row
   })
 
   return c.json({ member }, 201)
@@ -281,7 +290,7 @@ membersRouter.patch('/:id/role', validate(updateMemberRoleSchema, 'json'), async
   const body = getValidated<typeof updateMemberRoleSchema>(c, 'json')!
 
   const member = await db.query.tenantMembers.findFirst({
-    where: and(eq(tenantMembers.id, id), eq(tenantMembers.tenantId, tenant.tenantId)),
+    where: and(eq(tenantMembers.id, id), eq(tenantMembers.tenantId, tenant.tenantId), isNull(tenantMembers.deletedAt)),
   })
   if (!member) {
     return c.json({ error: 'Member not found' }, 404)
@@ -290,7 +299,7 @@ membersRouter.patch('/:id/role', validate(updateMemberRoleSchema, 'json'), async
   const [updated] = await db
     .update(tenantMembers)
     .set({ role: body.role })
-    .where(and(eq(tenantMembers.id, id), eq(tenantMembers.tenantId, tenant.tenantId)))
+    .where(and(eq(tenantMembers.id, id), eq(tenantMembers.tenantId, tenant.tenantId), isNull(tenantMembers.deletedAt)))
     .returning()
 
   await recordAudit(c, tenant.tenantId, {
@@ -315,7 +324,7 @@ membersRouter.patch('/:id/job-title', validate(updateJobTitleSchema, 'json'), as
   const [updated] = await db
     .update(tenantMembers)
     .set({ jobTitle: body.jobTitle })
-    .where(and(eq(tenantMembers.id, id), eq(tenantMembers.tenantId, tenant.tenantId)))
+    .where(and(eq(tenantMembers.id, id), eq(tenantMembers.tenantId, tenant.tenantId), isNull(tenantMembers.deletedAt)))
     .returning()
 
   if (!updated) {
@@ -334,7 +343,7 @@ membersRouter.patch('/:id/position', validate(updateMemberPositionSchema, 'json'
   const body = getValidated<typeof updateMemberPositionSchema>(c, 'json')!
 
   const member = await db.query.tenantMembers.findFirst({
-    where: and(eq(tenantMembers.id, id), eq(tenantMembers.tenantId, tenant.tenantId)),
+    where: and(eq(tenantMembers.id, id), eq(tenantMembers.tenantId, tenant.tenantId), isNull(tenantMembers.deletedAt)),
   })
   if (!member) {
     return c.json({ error: 'Member not found' }, 404)
@@ -343,7 +352,7 @@ membersRouter.patch('/:id/position', validate(updateMemberPositionSchema, 'json'
   let position: { id: string; defaultRoleId: string | null } | null = null
   if (body.positionId) {
     const found = await db.query.positions.findFirst({
-      where: and(eq(positions.id, body.positionId), eq(positions.tenantId, tenant.tenantId)),
+      where: and(eq(positions.id, body.positionId), eq(positions.tenantId, tenant.tenantId), isNull(positions.deletedAt)),
     })
     if (!found) {
       return c.json({ error: 'Position not found in this tenant' }, 404)
@@ -354,7 +363,7 @@ membersRouter.patch('/:id/position', validate(updateMemberPositionSchema, 'json'
   const [updated] = await db
     .update(tenantMembers)
     .set({ positionId: position?.id ?? null })
-    .where(and(eq(tenantMembers.id, id), eq(tenantMembers.tenantId, tenant.tenantId)))
+    .where(and(eq(tenantMembers.id, id), eq(tenantMembers.tenantId, tenant.tenantId), isNull(tenantMembers.deletedAt)))
     .returning()
 
   // Auto-grant the position's default RBAC role, if any.
@@ -373,34 +382,42 @@ membersRouter.delete('/:id', async (c) => {
   }
   const { id } = c.req.param()
 
-  const member = await db.query.tenantMembers.findFirst({
-    where: and(eq(tenantMembers.id, id), eq(tenantMembers.tenantId, tenant.tenantId)),
+  try {
+  await db.transaction(async (tx) => {
+    const rows = await tx.execute(sql`
+      select id, user_id, role, job_title, position_id from tenant_members
+      where id = ${id} and tenant_id = ${tenant.tenantId} and deleted_at is null
+      for update
+    `)
+    const member = (rows as unknown as Array<Record<string, unknown>>)[0] as Record<string, unknown> | undefined
+    if (!member) {
+      throw Object.assign(new Error('Member not found'), { httpStatus: 404 })
+    }
+    if (member.role === 'owner' && authUser.platformRole !== 'hub-admin') {
+      throw Object.assign(new Error('Cannot remove owner'), { httpStatus: 403 })
+    }
+
+    await tx.delete(userRoles).where(and(
+      eq(userRoles.userId, String(member.user_id)),
+      eq(userRoles.tenantId, tenant.tenantId),
+    ))
+    await tx.update(tenantMembers)
+      .set({ deletedAt: new Date() })
+      .where(eq(tenantMembers.id, id))
+
+    await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+      action: 'member.remove',
+      module: 'umas',
+      recordId: String(member.user_id),
+      oldValues: { role: member.role, jobTitle: member.job_title, positionId: member.position_id },
+    }, auditMeta(c))
   })
-
-  if (!member) {
-    return c.json({ error: 'Member not found' }, 404)
+  } catch (e) {
+    const status = (e as { httpStatus?: number })?.httpStatus
+    if (status === 404) return c.json({ error: 'Member not found' }, 404)
+    if (status === 403) return c.json({ error: 'Cannot remove owner' }, 403)
+    throw e
   }
-
-  // Owners are protected from removal by tenant managers, but hub-admin
-  // (platform) can remove anyone — they retain access via bypass anyway,
-  // so a company can never lock itself out this way.
-  if (member.role === 'owner' && authUser.platformRole !== 'hub-admin') {
-    return c.json({ error: 'Cannot remove owner' }, 403)
-  }
-
-  // Revoke this tenant's RBAC roles together with the membership.
-  await db.delete(userRoles).where(and(
-    eq(userRoles.userId, member.userId),
-    eq(userRoles.tenantId, tenant.tenantId),
-  ))
-  await db.delete(tenantMembers).where(eq(tenantMembers.id, id))
-
-  await recordAudit(c, tenant.tenantId, {
-    action: 'member.remove',
-    module: 'umas',
-    recordId: member.userId,
-    oldValues: { role: member.role, jobTitle: member.jobTitle, positionId: member.positionId },
-  })
 
   return c.json({ message: 'Member removed' })
 })

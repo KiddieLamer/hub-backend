@@ -7,6 +7,7 @@ import { authMiddleware, type Variables as AuthVariables } from '../../../middle
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
 import { parsePagination, paginated } from '../../../lib/pagination'
+import { platformScopeGuard } from '../../../lib/platform-scope'
 import { validate, getValidated } from '../../../middleware/validate'
 
 type Variables = AuthVariables & TenantVariables
@@ -14,6 +15,7 @@ type Variables = AuthVariables & TenantVariables
 const vouchersRouter = new Hono<{ Variables: Variables }>()
 vouchersRouter.use('*', authMiddleware)
 vouchersRouter.use('*', tenantMiddleware)
+vouchersRouter.use('*', platformScopeGuard('/api/catalog/vouchers', (c) => c.json(paginated('vouchers', [], 0, parsePagination(c)))))
 vouchersRouter.use('*', requireModuleAccess('catalog:read', 'catalog:write'))
 
 const datePattern = /^\d{4}-\d{2}-\d{2}$/

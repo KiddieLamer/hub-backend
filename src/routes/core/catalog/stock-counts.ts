@@ -7,19 +7,22 @@ import {
   stockCountLines,
   catalogItems,
   catalogLocations,
-  stockMovements,
 } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
 import { parsePagination, paginated } from '../../../lib/pagination'
+import { platformScopeGuard } from '../../../lib/platform-scope'
 import { validate, getValidated } from '../../../middleware/validate'
+import { sql } from 'drizzle-orm'
+import { applyStockMovement, StockError } from '../../../lib/stock'
 
 type Variables = AuthVariables & TenantVariables
 
 const router = new Hono<{ Variables: Variables }>()
 router.use('*', authMiddleware)
 router.use('*', tenantMiddleware)
+router.use('*', platformScopeGuard('/api/catalog/stock-counts', (c) => c.json(paginated('counts', [], 0, parsePagination(c)))))
 router.use('*', requireModuleAccess('catalog:read', 'catalog:write'))
 
 const createSchema = z.object({
@@ -195,42 +198,54 @@ router.post('/:id/approve', async (c) => {
   const tenant = c.get('tenant')
   const user = c.get('user')
   const { id } = c.req.param()
-  const row = (await enrich(tenant.tenantId, id))[0]
-  if (!row) return c.json({ error: 'Stock count not found' }, 404)
-  if (row.status !== 'draft') return c.json({ error: 'Sesi sudah diproses' }, 409)
-  if (row.filledCount !== row.itemCount) return c.json({ error: 'Belum semua baris diisi' }, 400)
 
-  const lines = await db.query.stockCountLines.findMany({
-    where: and(eq(stockCountLines.tenantId, tenant.tenantId), eq(stockCountLines.countId, id)),
-  })
-  for (const line of lines) {
-    const variance = line.variance
-    if (variance === 0) continue
-    const item = await db.query.catalogItems.findFirst({
-      where: and(eq(catalogItems.id, line.itemId), eq(catalogItems.tenantId, tenant.tenantId)),
+  try {
+    await db.transaction(async (tx) => {
+      // Kunci sesi opname: approve hanya dari draft dan hanya sekali.
+      const lockedRows = await tx.execute(sql`
+        select id, status, code, location_id from stock_counts
+        where id = ${id} and tenant_id = ${tenant.tenantId}
+        for update
+      `)
+      const locked = (lockedRows as unknown as Array<Record<string, unknown>>)[0] as
+        | { id: string; status: string; code: string; location_id: string | null }
+        | undefined
+      if (!locked) throw new StockError(404, 'Stock count not found')
+      if (locked.status !== 'draft') throw new StockError(409, 'Sesi sudah diproses')
+
+      const lines = await tx
+        .select()
+        .from(stockCountLines)
+        .where(and(eq(stockCountLines.tenantId, tenant.tenantId), eq(stockCountLines.countId, id)))
+      if (lines.some((l) => l.physicalQty === null)) {
+        throw new StockError(400, 'Belum semua baris diisi')
+      }
+
+      // Semantik absolut: stok akhir tiap item = physicalQty hasil hitung,
+      // movement dicatat sebesar selisih terhadap saldo terkini yang terkunci.
+      for (const line of lines) {
+        await applyStockMovement(tx, tenant.tenantId, {
+          itemId: line.itemId,
+          targetQuantity: line.physicalQty as number,
+          locationId: locked.location_id ?? null,
+          ignoreReservations: true,
+          movementType: 'adjustment_opname',
+          performedBy: user.id,
+          notes: `Opname ${locked.code}${line.notes ? ` · ${line.notes}` : ''}`,
+        })
+      }
+
+      await tx.update(stockCounts).set({
+        status: 'approved',
+        approvedBy: user.id,
+        approvedAt: new Date(),
+        updatedAt: new Date(),
+      }).where(and(eq(stockCounts.id, id), eq(stockCounts.tenantId, tenant.tenantId)))
     })
-    if (!item) return c.json({ error: 'Item tidak ditemukan' }, 404)
-    const before = item.stockQuantity ?? 0
-    const after = before + variance
-    if (after < 0) return c.json({ error: `Stok ${item.itemCode} tidak boleh negatif` }, 400)
-    await db.insert(stockMovements).values({
-      catalogItemId: item.id,
-      movementType: 'adjustment_opname',
-      quantity: variance,
-      stockBefore: before,
-      stockAfter: after,
-      performedBy: user.id,
-      notes: `Opname ${row.code}${line.notes ? ` · ${line.notes}` : ''}`,
-    })
-    await db.update(catalogItems).set({ stockQuantity: after, updatedAt: new Date() })
-      .where(and(eq(catalogItems.id, item.id), eq(catalogItems.tenantId, tenant.tenantId)))
+  } catch (err) {
+    if (err instanceof StockError) return c.json({ error: err.message }, err.status)
+    throw err
   }
-  await db.update(stockCounts).set({
-    status: 'approved',
-    approvedBy: user.id,
-    approvedAt: new Date(),
-    updatedAt: new Date(),
-  }).where(and(eq(stockCounts.id, id), eq(stockCounts.tenantId, tenant.tenantId)))
 
   return c.json({ count: (await enrich(tenant.tenantId, id))[0] })
 })

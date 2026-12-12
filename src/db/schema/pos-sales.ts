@@ -1,0 +1,49 @@
+import { pgTable, uuid, varchar, integer, decimal, timestamp, unique } from 'drizzle-orm/pg-core'
+import { tenants } from './tenants'
+import { users } from './users'
+import { clients } from './clients'
+import { catalogItems } from './catalog-items'
+import { catalogLocations } from './catalog-locations'
+import { stockReservations } from './stock-reservations'
+import { stockMovements } from './stock-movements'
+
+/**
+ * P1-c/P2-c — ledger penjualan POS. Checkout menulis sale + lines +
+ * movement stok dalam satu transaksi; jurnal penjualan diposting dari
+ * sale yang sama (sourceType 'pos_sale'). Harga/biaya adalah snapshot
+ * master terkunci saat checkout.
+ */
+export const posSales = pgTable('pos_sales', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  saleNumber: varchar('sale_number', { length: 100 }).notNull(),
+  clientId: uuid('client_id').references(() => clients.id, { onDelete: 'set null' }),
+  soldBy: uuid('sold_by').references(() => users.id, { onDelete: 'restrict' }).notNull(),
+  paymentMethod: varchar('payment_method', { length: 30 }).default('cash').notNull(),
+  total: decimal('total', { precision: 15, scale: 2 }).default('0.00').notNull(),
+  status: varchar('status', { length: 20 }).default('posted').notNull(),
+  soldAt: timestamp('sold_at').defaultNow().notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+}, (table) => [
+  unique('pos_sales_tenant_number_unique').on(table.tenantId, table.saleNumber),
+])
+
+export type PosSale = typeof posSales.$inferSelect
+export type NewPosSale = typeof posSales.$inferInsert
+
+export const posSaleLines = pgTable('pos_sale_lines', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  posSaleId: uuid('pos_sale_id').references(() => posSales.id, { onDelete: 'cascade' }).notNull(),
+  catalogItemId: uuid('catalog_item_id').references(() => catalogItems.id, { onDelete: 'restrict' }).notNull(),
+  locationId: uuid('location_id').references(() => catalogLocations.id, { onDelete: 'set null' }),
+  reservationId: uuid('reservation_id').references(() => stockReservations.id, { onDelete: 'set null' }),
+  stockMovementId: uuid('stock_movement_id').references(() => stockMovements.id, { onDelete: 'set null' }),
+  quantity: integer('quantity').notNull(),
+  unitPrice: decimal('unit_price', { precision: 15, scale: 2 }).notNull(),
+  unitCost: decimal('unit_cost', { precision: 15, scale: 2 }).default('0.00').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+})
+
+export type PosSaleLine = typeof posSaleLines.$inferSelect
+export type NewPosSaleLine = typeof posSaleLines.$inferInsert

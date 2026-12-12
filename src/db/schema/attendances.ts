@@ -1,4 +1,5 @@
-import { pgTable, uuid, varchar, date, timestamp, integer } from 'drizzle-orm/pg-core'
+import { pgTable, uuid, varchar, date, timestamp, integer, uniqueIndex } from 'drizzle-orm/pg-core'
+import { sql } from 'drizzle-orm'
 import { users } from './users'
 import { tenants } from './tenants'
 
@@ -17,7 +18,12 @@ export const attendances = pgTable('attendances', {
   lateMinutes: integer('late_minutes').default(0).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
-})
+  deletedAt: timestamp('deleted_at'),
+}, (table) => ({
+  tenantUserDateUq: uniqueIndex('attendances_tenant_user_date_uq')
+    .on(table.tenantId, table.userId, table.attendanceDate)
+    .where(sql`${table.deletedAt} is null`),
+}))
 
 export type Attendance = typeof attendances.$inferSelect
 export type NewAttendance = typeof attendances.$inferInsert

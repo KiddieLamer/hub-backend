@@ -17,6 +17,7 @@ export const leaveRequests = pgTable('leave_requests', {
   approvedBy: uuid('approved_by').references(() => users.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  deletedAt: timestamp('deleted_at'),
 })
 
 export type LeaveRequest = typeof leaveRequests.$inferSelect

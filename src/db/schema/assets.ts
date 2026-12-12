@@ -1,4 +1,5 @@
-import { pgTable, uuid, varchar, text, date, decimal, integer, timestamp } from 'drizzle-orm/pg-core'
+import { pgTable, uuid, varchar, text, date, decimal, integer, timestamp, unique, uniqueIndex } from 'drizzle-orm/pg-core'
+import { sql } from 'drizzle-orm'
 import { tenants } from './tenants'
 import { users } from './users'
 
@@ -6,8 +7,8 @@ export const assets = pgTable('assets', {
   // 1. Identitas & Spesifikasi Barang
   id: uuid('id').defaultRandom().primaryKey(),
   tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
-  assetCode: varchar('asset_code', { length: 100 }).notNull().unique(),
-  serialNumber: varchar('serial_number', { length: 100 }).unique(),
+  assetCode: varchar('asset_code', { length: 100 }).notNull(),
+  serialNumber: varchar('serial_number', { length: 100 }),
   name: varchar('name', { length: 255 }).notNull(),
   category: varchar('category', { length: 100 }).notNull(),
   brandModel: varchar('brand_model', { length: 100 }),
@@ -35,7 +36,12 @@ export const assets = pgTable('assets', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
   deletedAt: timestamp('deleted_at'),
-})
+}, (table) => [
+  unique('assets_tenant_code_unique').on(table.tenantId, table.assetCode),
+  uniqueIndex('assets_tenant_serial_uq')
+    .on(table.tenantId, table.serialNumber)
+    .where(sql`${table.serialNumber} is not null and ${table.deletedAt} is null`),
+])
 
 export type Asset = typeof assets.$inferSelect
 export type NewAsset = typeof assets.$inferInsert

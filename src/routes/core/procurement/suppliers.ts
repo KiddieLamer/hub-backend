@@ -7,6 +7,7 @@ import { authMiddleware, type Variables as AuthVariables } from '../../../middle
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
 import { parsePagination, paginated } from '../../../lib/pagination'
+import { platformScopeGuard } from '../../../lib/platform-scope'
 import { validate, getValidated } from '../../../middleware/validate'
 
 type Variables = AuthVariables & TenantVariables
@@ -14,6 +15,7 @@ type Variables = AuthVariables & TenantVariables
 const suppliersRouter = new Hono<{ Variables: Variables }>()
 suppliersRouter.use('*', authMiddleware)
 suppliersRouter.use('*', tenantMiddleware)
+suppliersRouter.use('*', platformScopeGuard('/api/suppliers', (c) => c.json(paginated('suppliers', [], 0, parsePagination(c)))))
 suppliersRouter.use('*', requireModuleAccess('procurement:read', 'procurement:write'))
 
 const createSupplierSchema = z.object({
