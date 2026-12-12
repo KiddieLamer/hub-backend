@@ -176,4 +176,34 @@ describe.skipIf(!hasDb)('Bank statement import T-BANK-2', () => {
     const cross = await req('GET', `/api/finance/bank-statements/${statementId}`, undefined, otherTenantId)
     expect(cross.status).toBe(404)
   }, 30000)
+
+  it('impor CSV gaya bank lokal: titik koma, DD/MM/YYYY, desimal koma, debit/kredit terpisah', async () => {
+    const csvText = [
+      'Tanggal;Keterangan;Debit;Kredit;Saldo',
+      '03/01/2027;"Transfer masuk, customer C";0,00;2.500.000,00;12.500.000,00',
+      '04/01/2027;Biaya admin;15.000,00;;12.485.000,00',
+    ].join('\n')
+
+    const res = await req('POST', '/api/finance/bank-statements/import', {
+      statementNumber: 'BST-CSV-001',
+      bankName: 'Bank Uji CSV',
+      periodStart: '2027-01-01',
+      periodEnd: '2027-01-31',
+      sourceFileName: 'mutasi-jan2027.csv',
+      csvText,
+    })
+    expect(res.status).toBe(201)
+    expect(res.json.lines).toHaveLength(2)
+    expect(res.json.lines[0].lineDate).toBe('2027-01-03')
+    expect(res.json.lines[0].description).toContain('customer C')
+    expect(res.json.lines[0].amount).toBe('2500000.00')
+    expect(res.json.lines[1].amount).toBe('-15000.00')
+
+    const badCsv = await req('POST', '/api/finance/bank-statements/import', {
+      periodStart: '2027-02-01', periodEnd: '2027-02-28',
+      csvText: 'Tanggal;Keterangan;Jumlah\n32/13/2027;Rusak;100,00',
+    })
+    expect(badCsv.status).toBe(400)
+    expect(badCsv.json.error).toContain('Baris 2')
+  }, 30000)
 })

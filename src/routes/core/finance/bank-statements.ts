@@ -12,6 +12,7 @@ import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { recordAuditTx } from '../../../lib/audit'
 import { toCents, fromCents } from '../../../lib/money'
 import { ensureDefaultAccounts, postJournalEntry, findEntryBySource, reverseJournalEntry } from '../../../lib/journal'
+import { parseStatementCsv, StatementCsvError } from '../../../lib/bank-statement-csv'
 
 type Variables = AuthVariables & TenantVariables
 
@@ -56,7 +57,17 @@ const importSchema = z.object({
   periodEnd: ymdSchema,
   sourceFileName: z.string().max(255).optional(),
   externalRef: z.string().max(100).optional(),
-  lines: z.array(importLineSchema).min(1).max(500),
+  lines: z.array(importLineSchema).min(1).max(500).optional(),
+  csvText: z.string().min(1).max(1000000).optional(),
+  columnMapping: z.object({
+    date: z.string().optional(),
+    description: z.string().optional(),
+    amount: z.string().optional(),
+    debit: z.string().optional(),
+    credit: z.string().optional(),
+    reference: z.string().optional(),
+  }).optional(),
+  dateFormat: z.enum(['auto', 'ymd', 'dmy', 'ymd-compact']).optional(),
 })
 
 bankStatementsRouter.post('/import', validate(importSchema, 'json'), async (c) => {
@@ -67,7 +78,26 @@ bankStatementsRouter.post('/import', validate(importSchema, 'json'), async (c) =
   if (body.periodEnd < body.periodStart) {
     return c.json({ error: 'Rentang periode statement tidak valid' }, 400)
   }
-  for (const line of body.lines) {
+
+  let effectiveLines = body.lines ?? []
+  if (body.csvText) {
+    try {
+      effectiveLines = parseStatementCsv(body.csvText, {
+        mapping: body.columnMapping,
+        dateFormat: body.dateFormat,
+      })
+    } catch (e) {
+      if (e instanceof StatementCsvError) {
+        return c.json({ error: e.row ? `Baris ${e.row}: ${e.message}` : e.message }, 400)
+      }
+      throw e
+    }
+  }
+  if (effectiveLines.length === 0) {
+    return c.json({ error: 'lines atau csvText wajib diisi' }, 400)
+  }
+
+  for (const line of effectiveLines) {
     if (toCents(line.amount) === 0n) {
       return c.json({ error: 'Nominal baris statement tidak boleh nol' }, 400)
     }
@@ -100,7 +130,7 @@ bankStatementsRouter.post('/import', validate(importSchema, 'json'), async (c) =
 
       let totalCents = 0n
       const createdLines: Array<typeof bankStatementLines.$inferSelect> = []
-      for (const line of body.lines) {
+      for (const line of effectiveLines) {
         const amountCents = toCents(line.amount)
         totalCents += amountCents
         const abs = amountCents < 0n ? -amountCents : amountCents
@@ -141,7 +171,7 @@ bankStatementsRouter.post('/import', validate(importSchema, 'json'), async (c) =
       await recordAuditTx(tx, tenant.tenantId, authUser.id, {
         action: 'bank_statement.import', module: 'finance', recordId: statement.id,
         newValues: {
-          statementNumber, lines: createdLines.length, totalAmount: fromCents(totalCents),
+          statementNumber, lines: createdLines.length, importSource: body.csvText ? 'csv' : 'json', totalAmount: fromCents(totalCents),
           periodStart: body.periodStart, periodEnd: body.periodEnd,
         },
       }, auditMeta(c))
