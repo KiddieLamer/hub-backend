@@ -17,6 +17,7 @@ export class JournalPostingError extends Error {
 
 const DEFAULT_ACCOUNTS: Array<{ code: string; name: string; type: AccountType }> = [
   { code: '1001', name: 'Kas & Bank', type: 'cash' },
+  { code: '1009', name: 'Penampungan Bank', type: 'cash' },
   { code: '1101', name: 'Piutang Usaha', type: 'receivable' },
   { code: '1401', name: 'Persediaan', type: 'inventory' },
   { code: '2101', name: 'PPN Terutang', type: 'tax_payable' },
@@ -25,6 +26,7 @@ const DEFAULT_ACCOUNTS: Array<{ code: string; name: string; type: AccountType }>
   { code: '4101', name: 'Pendapatan', type: 'revenue' },
   { code: '6101', name: 'Beban Gaji', type: 'expense' },
   { code: '6102', name: 'Beban Pokok Penjualan', type: 'expense' },
+  { code: '9101', name: 'Selisih Kas POS', type: 'expense' },
 ]
 
 const ACCOUNT_TYPES: AccountType[] = ['receivable', 'cash', 'revenue', 'tax_payable', 'inventory', 'payable', 'expense']

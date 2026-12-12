@@ -19,6 +19,7 @@ export const catalogItems = pgTable('catalog_items', {
   imageUrl: text('image_url'),
   /** Semua gambar item; elemen pertama = gambar utama (cover). */
   imageUrls: jsonb('image_urls').$type<string[]>().default([]).notNull(),
+  saleWarn: varchar('sale_warn', { length: 20 }).default('none').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 }, (table) => [uniqueIndex('catalog_items_tenant_code_unique').on(table.tenantId, table.itemCode)])

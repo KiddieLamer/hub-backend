@@ -104,6 +104,9 @@ describe.skipIf(!hasDb)('P2-c wave C POS integration', () => {
     })
     expect(gr.status).toBe(201)
     expect(await stockOf()).toBe(4)
+    const ses = await req('POST', '/api/pos-sessions', { openingCash: '0.00' })
+    expect(ses.status).toBe(201)
+    expect((await req('POST', `/api/pos-sessions/${ses.json.session.id}/open`)).status).toBe(200)
   }, 90000)
 
   afterAll(async () => {

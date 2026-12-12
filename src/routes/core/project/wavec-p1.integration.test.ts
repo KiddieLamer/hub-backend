@@ -99,6 +99,9 @@ describe.skipIf(!hasDb)('P1-c wave C integration', () => {
     doneColId = cols[cols.length - 1].id
     expect(cols[cols.length - 1].name).toBe('Done')
     void and
+    const ses = await req('POST', '/api/pos-sessions', { openingCash: '0.00' })
+    expect(ses.status).toBe(201)
+    expect((await req('POST', `/api/pos-sessions/${ses.json.session.id}/open`)).status).toBe(200)
   }, 90000)
 
   afterAll(async () => {

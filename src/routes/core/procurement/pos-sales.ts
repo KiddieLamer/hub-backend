@@ -8,7 +8,7 @@ import { tenantMiddleware, type TenantVariables } from '../../../middleware/tena
 import { validate, getValidated } from '../../../middleware/validate'
 import { platformScopeGuard } from '../../../lib/platform-scope'
 import { applyStockMovement, consumeReservation, StockError } from '../../../lib/stock'
-import { stockReservations, posSales, posSaleLines, clients } from '../../../db/schema'
+import { stockReservations, posSales, posSaleLines, posSessions, clients } from '../../../db/schema'
 import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { postJournalEntry, ensureDefaultAccounts, JournalPostingError } from '../../../lib/journal'
 import { fromCents, lineAmountCents } from '../../../lib/money'
@@ -35,6 +35,7 @@ const checkoutSchema = z.object({
   })).min(1),
   paymentMethod: z.enum(['cash', 'transfer', 'qris', 'card']).default('cash'),
   clientId: z.string().uuid().nullable().optional(),
+  sessionId: z.string().uuid().nullable().optional(),
 })
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0]
@@ -76,11 +77,37 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
         if (!client) throw new StockError(404, 'Client not found in this tenant')
       }
 
+      // Gerbang sesi (keputusan Q3): checkout wajib menempel ke sesi opened
+      // tenant — eksplisit via sessionId atau satu-satunya sesi opened aktif.
+      let sessionId: string
+      if (body.sessionId) {
+        const rows = await tx.execute(sql`
+          select id, state from pos_sessions
+          where id = ${body.sessionId} and tenant_id = ${tenant.tenantId}
+          for update
+        `)
+        const sRow = (rows as unknown as Array<Record<string, unknown>>)[0] as { id: string; state: string } | undefined
+        if (!sRow) throw new StockError(404, 'POS session not found')
+        if (sRow.state !== 'opened') throw new StockError(409, `Sesi POS berstatus ${sRow.state}, checkout tidak dapat dilakukan`)
+        sessionId = sRow.id
+      } else {
+        const rows = await tx.execute(sql`
+          select id from pos_sessions
+          where tenant_id = ${tenant.tenantId} and state = 'opened'
+          limit 1
+          for update
+        `)
+        const sRow = (rows as unknown as Array<Record<string, unknown>>)[0] as { id: string } | undefined
+        if (!sRow) throw new StockError(409, 'Tidak ada sesi POS yang opened — buka sesi terlebih dahulu')
+        sessionId = sRow.id
+      }
+
       const saleNumber = await nextDocumentNumber(tx, tenant.tenantId, 'pos_sale', new Date())
       const [sale] = await tx.insert(posSales).values({
         tenantId: tenant.tenantId,
         saleNumber,
         clientId: body.clientId ?? null,
+        sessionId,
         soldBy: authUser.id,
         paymentMethod: body.paymentMethod,
         total: '0.00',

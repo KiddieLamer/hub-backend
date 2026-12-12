@@ -40,6 +40,7 @@ const createClientSchema = z.object({
   billingEmail: z.string().email().optional(),
   mobile: z.string().max(20).optional(),
   topic: z.string().max(255).optional(),
+  saleWarn: z.enum(['none', 'warning', 'block']).default('none'),
   rating: z.string().max(20).optional(),
   budget: z.string().max(50).optional(),
   identityType: z.string().max(20).optional(),

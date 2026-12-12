@@ -100,6 +100,9 @@ describe.skipIf(!hasDb)('P1-catalog procurement integration', () => {
     const vendorRes = await req('POST', '/api/procurement/vendors', { companyName: 'Vendor P1 Uji' })
     expect(vendorRes.status).toBe(201)
     vendorId = vendorRes.json.vendor.id
+    const ses = await req('POST', '/api/pos-sessions', { openingCash: '0.00' })
+    expect(ses.status).toBe(201)
+    expect((await req('POST', `/api/pos-sessions/${ses.json.session.id}/open`)).status).toBe(200)
   }, 30000)
 
   afterAll(async () => {

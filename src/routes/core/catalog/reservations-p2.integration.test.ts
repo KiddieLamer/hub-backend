@@ -100,6 +100,9 @@ describe.skipIf(!hasDb)('P2-catalog locations & reservations integration', () =>
     })
     expect(itemRes.status).toBe(201)
     itemId = itemRes.json.item.id
+    const ses = await req('POST', '/api/pos-sessions', { openingCash: '0.00' })
+    expect(ses.status).toBe(201)
+    expect((await req('POST', `/api/pos-sessions/${ses.json.session.id}/open`)).status).toBe(200)
   }, 30000)
 
   afterAll(async () => {

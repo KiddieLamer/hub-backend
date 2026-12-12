@@ -1,0 +1,2 @@
+ALTER TABLE "bank_statement_lines" ADD COLUMN "matched_clearing_entry_id" uuid;--> statement-breakpoint
+ALTER TABLE "bank_statement_lines" ADD CONSTRAINT "bank_statement_lines_matched_clearing_entry_id_journal_entries_id_fk" FOREIGN KEY ("matched_clearing_entry_id") REFERENCES "public"."journal_entries"("id") ON DELETE set null ON UPDATE no action;

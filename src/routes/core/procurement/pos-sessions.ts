@@ -1,0 +1,356 @@
+import { Hono } from 'hono'
+import { z } from 'zod'
+import { eq, and, desc, sql } from 'drizzle-orm'
+import { db } from '../../../db'
+import { posSessions, posConfigs, posSales } from '../../../db/schema'
+import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
+import { requireModuleAccess } from '../../../middleware/rbac'
+import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
+import { validate, getValidated } from '../../../middleware/validate'
+import { platformScopeGuard } from '../../../lib/platform-scope'
+import { nextDocumentNumber } from '../../../lib/document-sequences'
+import { postJournalEntry, ensureDefaultAccounts, JournalPostingError } from '../../../lib/journal'
+import { fromCents, toCents } from '../../../lib/money'
+import { recordAuditTx } from '../../../lib/audit'
+
+type Variables = AuthVariables & TenantVariables
+
+// POS Session (V1, keputusan Q1–Q4 di docs/odoo-adoption/05-open-questions.md):
+// jurnal per sale dipertahankan; sesi hanya menandai periode kasir dan
+// closing mencatat selisih kas ke akun 9101 dengan flag review manajer.
+export const posSessionsRouter = new Hono<{ Variables: Variables }>()
+posSessionsRouter.use('*', authMiddleware)
+posSessionsRouter.use('*', tenantMiddleware)
+posSessionsRouter.use('*', platformScopeGuard('/api/pos-sessions', (c) => c.json({ sessions: [], total: 0 })))
+posSessionsRouter.use('*', requireModuleAccess('procurement:read', 'procurement:write'))
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+class SessionError extends Error {
+  status: 404 | 409
+  constructor(status: 404 | 409, message: string) { super(message); this.status = status }
+}
+
+function auditMeta(c: any) {
+  return { ipAddress: c.req.header('x-forwarded-for') || c.req.header('x-real-ip') || null, userAgent: c.req.header('user-agent') || null }
+}
+
+type LockedSession = {
+  id: string; sessionNumber: string; state: string; openingCash: string
+}
+
+async function lockSession(tx: Tx, tenantId: string, id: string): Promise<LockedSession | null> {
+  const rows = await tx.execute(sql`
+    select id, session_number, state, opening_cash from pos_sessions
+    where id = ${id} and tenant_id = ${tenantId}
+    for update
+  `)
+  const r = (rows as unknown as Array<Record<string, unknown>>)[0] as Record<string, unknown> | undefined
+  if (!r) return null
+  return {
+    id: String(r.id), sessionNumber: String(r.session_number),
+    state: String(r.state), openingCash: String(r.opening_cash),
+  }
+}
+
+async function cashSalesTotalCents(tx: Tx, tenantId: string, sessionId: string): Promise<bigint> {
+  const rows = await tx.execute(sql`
+    select coalesce(sum(total), 0) as total from pos_sales
+    where tenant_id = ${tenantId} and session_id = ${sessionId}
+      and status = 'posted' and payment_method = 'cash'
+  `)
+  return toCents(String((rows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
+}
+
+const moneyString = z.string().regex(/^\d+(\.\d{1,2})?$/, 'Nominal harus desimal skala-2')
+
+const createSessionSchema = z.object({
+  openingCash: moneyString.default('0.00'),
+})
+
+posSessionsRouter.post('/', validate(createSessionSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof createSessionSchema>(c, 'json')!
+
+  try {
+    const session = await db.transaction(async (tx) => {
+      await tx.insert(posConfigs).values({ tenantId: tenant.tenantId })
+        .onConflictDoNothing({ target: [posConfigs.tenantId] })
+      const sessionNumber = await nextDocumentNumber(tx, tenant.tenantId, 'pos_session', new Date())
+      const [row] = await tx.insert(posSessions).values({
+        tenantId: tenant.tenantId,
+        sessionNumber,
+        openedBy: authUser.id,
+        state: 'opening_control',
+        openingCash: body.openingCash,
+      }).returning()
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_session.create', module: 'pos', recordId: row.id,
+        newValues: { sessionNumber, openingCash: body.openingCash },
+      }, auditMeta(c))
+      return row
+    })
+    return c.json({ session }, 201)
+  } catch (e) {
+    if ((e as { code?: string })?.code === '23505') {
+      return c.json({ error: 'Sudah ada sesi POS aktif untuk tenant ini' }, 409)
+    }
+    throw e
+  }
+})
+
+posSessionsRouter.post('/:id/open', async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id } = c.req.param()
+  try {
+    const updated = await db.transaction(async (tx) => {
+      const row = await lockSession(tx, tenant.tenantId, id)
+      if (!row) throw new SessionError(404, 'POS session not found')
+      if (row.state !== 'opening_control') {
+        throw new SessionError(409, `Sesi berstatus ${row.state} tidak dapat dibuka`)
+      }
+      const [out] = await tx.update(posSessions)
+        .set({ state: 'opened', openedAt: new Date(), updatedAt: new Date() })
+        .where(eq(posSessions.id, id))
+        .returning()
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_session.open', module: 'pos', recordId: id,
+        newValues: { sessionNumber: row.sessionNumber, openingCash: row.openingCash },
+      }, auditMeta(c))
+      return out
+    })
+    return c.json({ session: updated })
+  } catch (e) {
+    if (e instanceof SessionError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
+})
+
+posSessionsRouter.get('/', async (c) => {
+  const tenant = c.get('tenant')
+  const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '20', 10) || 20, 1), 100)
+  const rows = await db.select().from(posSessions)
+    .where(eq(posSessions.tenantId, tenant.tenantId))
+    .orderBy(desc(posSessions.createdAt))
+    .limit(limit)
+  return c.json({ sessions: rows, total: rows.length })
+})
+
+posSessionsRouter.get('/:id', async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
+  const [session] = await db.select().from(posSessions)
+    .where(and(eq(posSessions.id, id), eq(posSessions.tenantId, tenant.tenantId)))
+    .limit(1)
+  if (!session) return c.json({ error: 'POS session not found' }, 404)
+
+  const agg = await db.execute(sql`
+    select count(*)::int as sale_count,
+           coalesce(sum(total), 0) as total_all,
+           coalesce(sum(total) filter (where payment_method = 'cash'), 0) as total_cash
+    from pos_sales
+    where tenant_id = ${tenant.tenantId} and session_id = ${id} and status = 'posted'
+  `)
+  const row = (agg as unknown as Array<Record<string, unknown>>)[0] ?? {}
+  return c.json({
+    session,
+    sales: {
+      count: Number(row.sale_count ?? 0),
+      total: String(row.total_all ?? '0.00'),
+      totalCash: String(row.total_cash ?? '0.00'),
+    },
+  })
+})
+
+posSessionsRouter.get('/:id/closing-preview', async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
+  const [session] = await db.select().from(posSessions)
+    .where(and(eq(posSessions.id, id), eq(posSessions.tenantId, tenant.tenantId)))
+    .limit(1)
+  if (!session) return c.json({ error: 'POS session not found' }, 404)
+
+  const totals = await db.execute(sql`
+    select coalesce(sum(total), 0) as total_all,
+           coalesce(sum(total) filter (where payment_method = 'cash'), 0) as total_cash,
+           count(*)::int as sale_count
+    from pos_sales
+    where tenant_id = ${tenant.tenantId} and session_id = ${id} and status = 'posted'
+  `)
+  const t = (totals as unknown as Array<Record<string, unknown>>)[0] ?? {}
+  const byMethod = await db.execute(sql`
+    select payment_method, count(*)::int as count, coalesce(sum(total), 0) as total
+    from pos_sales
+    where tenant_id = ${tenant.tenantId} and session_id = ${id} and status = 'posted'
+    group by payment_method
+    order by payment_method
+  `)
+  const moves = await db.execute(sql`
+    select sale_number, total, payment_method from pos_sales
+    where tenant_id = ${tenant.tenantId} and session_id = ${id} and status = 'posted'
+      and payment_method = 'cash'
+    order by sold_at, sale_number
+    limit 100
+  `)
+  const expectedCents = toCents(String(session.openingCash)) + toCents(String(t.total_cash ?? '0.00'))
+
+  return c.json({
+    session,
+    ordersDetails: { count: Number(t.sale_count ?? 0), amount: String(t.total_all ?? '0.00') },
+    defaultCashDetails: {
+      opening: String(session.openingCash),
+      paymentAmount: String(t.total_cash ?? '0.00'),
+      expectedCash: fromCents(expectedCents),
+      moves: (moves as unknown as Array<Record<string, unknown>>).map((m) => ({
+        saleNumber: String(m.sale_number), amount: String(m.total),
+      })),
+    },
+    nonCashPaymentMethods: (byMethod as unknown as Array<Record<string, unknown>>)
+      .filter((m) => String(m.payment_method) !== 'cash')
+      .map((m) => ({ name: String(m.payment_method), count: Number(m.count), amount: String(m.total) })),
+  })
+})
+
+posSessionsRouter.post('/:id/request-closing', async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id } = c.req.param()
+  try {
+    const updated = await db.transaction(async (tx) => {
+      const row = await lockSession(tx, tenant.tenantId, id)
+      if (!row) throw new SessionError(404, 'POS session not found')
+      if (row.state !== 'opened') {
+        throw new SessionError(409, `Sesi berstatus ${row.state} tidak dapat meminta closing`)
+      }
+      const [out] = await tx.update(posSessions)
+        .set({ state: 'closing_control', updatedAt: new Date() })
+        .where(eq(posSessions.id, id))
+        .returning()
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_session.request_closing', module: 'pos', recordId: id,
+        newValues: { sessionNumber: row.sessionNumber },
+      }, auditMeta(c))
+      return out
+    })
+    return c.json({ session: updated })
+  } catch (e) {
+    if (e instanceof SessionError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
+})
+
+posSessionsRouter.post('/:id/cancel-closing', async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id } = c.req.param()
+  try {
+    const updated = await db.transaction(async (tx) => {
+      const row = await lockSession(tx, tenant.tenantId, id)
+      if (!row) throw new SessionError(404, 'POS session not found')
+      if (row.state !== 'closing_control') {
+        throw new SessionError(409, `Sesi berstatus ${row.state} tidak sedang closing`)
+      }
+      const [out] = await tx.update(posSessions)
+        .set({ state: 'opened', updatedAt: new Date() })
+        .where(eq(posSessions.id, id))
+        .returning()
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_session.cancel_closing', module: 'pos', recordId: id,
+        newValues: { sessionNumber: row.sessionNumber },
+      }, auditMeta(c))
+      return out
+    })
+    return c.json({ session: updated })
+  } catch (e) {
+    if (e instanceof SessionError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
+})
+
+const closingSchema = z.object({ countedCash: moneyString })
+
+posSessionsRouter.post('/:id/closing', validate(closingSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id } = c.req.param()
+  const body = getValidated<typeof closingSchema>(c, 'json')!
+
+  try {
+    const updated = await db.transaction(async (tx) => {
+      const row = await lockSession(tx, tenant.tenantId, id)
+      if (!row) throw new SessionError(404, 'POS session not found')
+      if (row.state !== 'closing_control') {
+        throw new SessionError(409, `Sesi berstatus ${row.state} tidak dapat ditutup (minta closing dulu)`)
+      }
+
+      const expectedCents = toCents(row.openingCash) + await cashSalesTotalCents(tx, tenant.tenantId, id)
+      const countedCents = toCents(body.countedCash)
+      const differenceCents = countedCents - expectedCents
+
+      if (differenceCents !== 0n) {
+        await ensureDefaultAccounts(tx, tenant.tenantId)
+        const accRows = await tx.execute(sql`
+          select id from accounts
+          where tenant_id = ${tenant.tenantId} and code = '9101' and is_active = true
+          limit 1
+        `)
+        const differenceAccountId = (accRows as unknown as Array<Record<string, unknown>>)[0]?.id as string | undefined
+        if (!differenceAccountId) {
+          throw new JournalPostingError(400, 'Akun Selisih Kas POS (9101) tidak ditemukan/aktif')
+        }
+        const absDiff = differenceCents > 0n ? differenceCents : -differenceCents
+        await postJournalEntry(tx, tenant.tenantId, authUser.id, {
+          entryDate: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date()),
+          sourceType: 'pos_session_closing',
+          sourceId: id,
+          sourceNumber: row.sessionNumber,
+          memo: `Selisih kas closing ${row.sessionNumber}`,
+          lines: differenceCents > 0n
+            ? [
+                { accountType: 'cash' as const, debitCents: absDiff, description: `Kas lebih ${row.sessionNumber}` },
+                { accountId: differenceAccountId, creditCents: absDiff, description: `Selisih kas ${row.sessionNumber}` },
+              ]
+            : [
+                { accountId: differenceAccountId, debitCents: absDiff, description: `Selisih kas ${row.sessionNumber}` },
+                { accountType: 'cash' as const, creditCents: absDiff, description: `Kas kurang ${row.sessionNumber}` },
+              ],
+        })
+      }
+
+      const [out] = await tx.update(posSessions)
+        .set({
+          state: 'closed',
+          expectedCash: fromCents(expectedCents),
+          countedCash: body.countedCash,
+          difference: fromCents(differenceCents),
+          managerFlagged: differenceCents !== 0n,
+          closedAt: new Date(),
+          closedBy: authUser.id,
+          updatedAt: new Date(),
+        })
+        .where(eq(posSessions.id, id))
+        .returning()
+
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_session.close', module: 'pos', recordId: id,
+        newValues: {
+          sessionNumber: row.sessionNumber,
+          expectedCash: fromCents(expectedCents),
+          countedCash: body.countedCash,
+          difference: fromCents(differenceCents),
+          managerFlagged: differenceCents !== 0n,
+        },
+      }, auditMeta(c))
+      return out
+    })
+    return c.json({ session: updated })
+  } catch (e) {
+    if (e instanceof SessionError) return c.json({ error: e.message }, e.status)
+    if (e instanceof JournalPostingError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
+})
+
+export default posSessionsRouter

@@ -4,7 +4,7 @@ import { documentSequences } from '../db/schema'
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0]
 
-export type DocType = 'invoice' | 'quotation' | 'payment' | 'journal' | 'purchase_request' | 'purchase_order' | 'goods_receipt' | 'pos_sale' | 'partner_contract'
+export type DocType = 'invoice' | 'quotation' | 'payment' | 'journal' | 'purchase_request' | 'purchase_order' | 'goods_receipt' | 'pos_sale' | 'partner_contract' | 'pos_session' | 'stock_picking' | 'bank_statement'
 
 const PREFIX: Record<DocType, string> = {
   invoice: 'INV',
@@ -16,6 +16,9 @@ const PREFIX: Record<DocType, string> = {
   goods_receipt: 'GR',
   pos_sale: 'POS',
   partner_contract: 'CTR',
+  pos_session: 'SES',
+  stock_picking: 'PICK',
+  bank_statement: 'BST',
 }
 
 export function currentPeriod(date: Date = new Date()): string {

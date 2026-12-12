@@ -55,6 +55,7 @@ export const clients = pgTable('clients', {
   // 7. Audit & Tracking
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  saleWarn: varchar('sale_warn', { length: 20 }).default('none').notNull(),
   deletedAt: timestamp('deleted_at'),
 })
 

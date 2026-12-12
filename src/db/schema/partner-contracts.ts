@@ -1,4 +1,4 @@
-import { pgTable, uuid, varchar, text, date, decimal, timestamp, unique } from 'drizzle-orm/pg-core'
+import { pgTable, uuid, varchar, text, date, decimal, timestamp, integer, unique } from 'drizzle-orm/pg-core'
 import { tenants } from './tenants'
 import { clients } from './clients'
 import { users } from './users'
@@ -18,6 +18,12 @@ export const partnerContracts = pgTable('partner_contracts', {
   billingType: varchar('billing_type', { length: 20 }).default('fixed').notNull(),
   contractValue: decimal('contract_value', { precision: 15, scale: 2 }).default('0.00').notNull(),
   billedAmount: decimal('billed_amount', { precision: 15, scale: 2 }).default('0.00').notNull(),
+  // Recurrence Fase Berikutnya (T-REC): hanya relevan saat
+  // billing_type='recurring'. nextBillingDate null = tidak aktif.
+  billingInterval: varchar('billing_interval', { length: 20 }), // monthly | quarterly | yearly
+  nextBillingDate: date('next_billing_date'),
+  lastGeneratedDate: date('last_generated_date'),
+  billingDueDays: integer('billing_due_days').default(30).notNull(),
   startDate: date('start_date'),
   endDate: date('end_date'),
   status: varchar('status', { length: 20 }).default('draft').notNull(),

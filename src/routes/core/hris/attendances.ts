@@ -103,6 +103,62 @@ attendancesRouter.post('/check-in', validate(checkInSchema, 'json'), async (c) =
   }
 })
 
+const correctionSchema = z.object({
+  checkInTime: z.string().datetime().optional(),
+  checkOutTime: z.string().datetime().nullable().optional(),
+})
+
+// Koreksi manual waktu absensi (T-HR-3): hanya privileged (owner/admin/
+// hub-admin); check-out harus setelah check-in; perubahan ditandai
+// manualEditedAt/By + audit transaksional.
+attendancesRouter.patch('/:id', validate(correctionSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user') as { id: string; platformRole?: string }
+  if (authUser.platformRole !== 'hub-admin' && !['owner', 'admin'].includes(tenant.tenantRole)) {
+    return c.json({ error: 'Insufficient permissions' }, 403)
+  }
+  const { id } = c.req.param()
+  const body = getValidated<typeof correctionSchema>(c, 'json')!
+
+  const result = await db.transaction(async (tx) => {
+    const rows = await tx.execute(sql`
+      select id, check_in_time, check_out_time from attendances
+      where id = ${id} and tenant_id = ${tenant.tenantId} and deleted_at is null
+      for update
+    `)
+    const row = (rows as unknown as Array<Record<string, unknown>>)[0] as
+      | { id: string; check_in_time: string | null; check_out_time: string | null }
+      | undefined
+    if (!row) return { error: 'Attendance not found', status: 404 as const }
+
+    const nextIn = body.checkInTime ? new Date(body.checkInTime) : row.check_in_time ? new Date(String(row.check_in_time)) : null
+    const nextOut = body.checkOutTime === null ? null : body.checkOutTime ? new Date(body.checkOutTime) : row.check_out_time ? new Date(String(row.check_out_time)) : null
+    if (nextIn && nextOut && nextOut <= nextIn) {
+      return { error: 'check-out harus setelah check-in', status: 400 as const }
+    }
+
+    const [updated] = await tx.update(attendances)
+      .set({
+        ...(body.checkInTime ? { checkInTime: new Date(body.checkInTime) } : {}),
+        ...(body.checkOutTime !== undefined ? { checkOutTime: body.checkOutTime ? new Date(body.checkOutTime) : null } : {}),
+        manualEditedAt: new Date(),
+        manualEditedBy: authUser.id,
+        updatedAt: new Date(),
+      })
+      .where(eq(attendances.id, id))
+      .returning()
+    await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+      action: 'attendance.correct', module: 'hris', recordId: id,
+      oldValues: { checkInTime: row.check_in_time, checkOutTime: row.check_out_time },
+      newValues: { checkInTime: updated.checkInTime, checkOutTime: updated.checkOutTime },
+    }, { ipAddress: c.req.header('x-forwarded-for') || c.req.header('x-real-ip') || null, userAgent: c.req.header('user-agent') || null })
+    return { attendance: updated }
+  })
+
+  if ('error' in result) return c.json({ error: result.error }, result.status)
+  return c.json({ attendance: result.attendance })
+})
+
 attendancesRouter.post('/check-out', validate(checkOutSchema, 'json'), async (c) => {
   const tenant = c.get('tenant')
   const authUser = c.get('user')

@@ -41,6 +41,7 @@ const createItemSchema = z.object({
   images: z.array(z.string()).max(12).optional(),
   locationIds: z.array(z.string().uuid()).optional(),
   amenityGroupIds: z.array(z.string().uuid()).optional(),
+  saleWarn: z.enum(['none', 'warning', 'block']).default('none'),
 })
 
 /**

@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono'
 import { z } from 'zod'
 import { eq, and, desc, isNull, sql, SQL, count } from 'drizzle-orm'
 import { db } from '../../../db'
-import { payrollProfiles, payrolls, payrollItems, tenantMembers, users } from '../../../db/schema'
+import { payrollProfiles, payrolls, payrollItems, tenantMembers, users, hrContracts } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
@@ -193,7 +193,8 @@ payrollRouter.post('/profile', validate(payrollProfileSchema, 'json'), async (c)
 const createPayrollSchema = z.object({
   periodMonth: z.number().int().min(1).max(12),
   periodYear: z.number().int().min(2000),
-  basicSalary: moneyString,
+  // Q8: kontrak kerja menjadi sumber wage bila basicSalary tidak dikirim.
+  basicSalary: moneyString.optional(),
   totalAllowances: moneyString.default('0.00'),
   totalDeductions: moneyString.default('0.00'),
   // P1: admin/owner boleh membuat untuk karyawan lain (divalidasi membership).
@@ -210,11 +211,6 @@ payrollRouter.post('/', validate(createPayrollSchema, 'json'), async (c) => {
     return c.json({ error: 'Hanya admin yang dapat membuat payroll untuk karyawan lain' }, 403)
   }
 
-  const netCents = computeNetCents(body.basicSalary, body.totalAllowances, body.totalDeductions)
-  if (netCents < 0n) {
-    return c.json({ error: 'Deductions melebihi basic salary + allowances' }, 400)
-  }
-
   try {
     const payroll = await db.transaction(async (tx) => {
       if (targetUserId !== authUser.id) {
@@ -224,12 +220,47 @@ payrollRouter.post('/', validate(createPayrollSchema, 'json'), async (c) => {
         })
         if (!member) throw new PayrollError(404, 'User not found in this tenant')
       }
+
+      // Resolusi wage (Q8): body > kontrak open > profil. Snapshot disimpan
+      // ke kolom payroll saat draft dibuat.
+      let basicSalary = body.basicSalary
+      if (!basicSalary) {
+        const contract = await tx.query.hrContracts.findFirst({
+          where: and(
+            eq(hrContracts.tenantId, tenant.tenantId),
+            eq(hrContracts.userId, targetUserId),
+            eq(hrContracts.status, 'open'),
+            isNull(hrContracts.deletedAt),
+          ),
+          columns: { wageBasic: true },
+        })
+        if (contract) {
+          basicSalary = String(contract.wageBasic)
+        } else {
+          const profile = await tx.query.payrollProfiles.findFirst({
+            where: and(
+              eq(payrollProfiles.tenantId, tenant.tenantId),
+              eq(payrollProfiles.userId, targetUserId),
+              isNull(payrollProfiles.deletedAt),
+            ),
+            columns: { basicSalary: true },
+          })
+          if (profile) basicSalary = String(profile.basicSalary)
+        }
+      }
+      if (!basicSalary) {
+        throw new PayrollError(400, 'basicSalary wajib diisi atau kontrak open/profil payroll tidak ditemukan')
+      }
+
+      const netCents = computeNetCents(basicSalary, body.totalAllowances, body.totalDeductions)
+      if (netCents < 0n) throw new PayrollError(400, 'Deductions melebihi basic salary + allowances')
+
       const [row] = await tx.insert(payrolls).values({
         tenantId: tenant.tenantId,
         userId: targetUserId,
         periodMonth: body.periodMonth,
         periodYear: body.periodYear,
-        basicSalary: body.basicSalary,
+        basicSalary,
         totalAllowances: body.totalAllowances,
         totalDeductions: body.totalDeductions,
         netSalary: fromCents(netCents),

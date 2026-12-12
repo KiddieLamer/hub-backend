@@ -30,13 +30,51 @@ const quotationRouter = new Hono<{ Variables: Variables }>()
  * `with: { items: true }` — relasi drizzle untuk quotations tidak pernah
  * didefinisikan di schema, jadi relational query itu selalu 500.
  */
+/** invoice_status turunan header (pilot T-SO-1, Q5 diputuskan header-level untuk V1). */
+function invoiceStatusOf(q: { status: string; convertedInvoiceId?: string | null }): 'no' | 'to_invoice' | 'invoiced' {
+  if (q.convertedInvoiceId) return 'invoiced'
+  if (q.status === 'confirmed' || q.status === 'locked') return 'to_invoice'
+  return 'no'
+}
+
+
+/** Sale-warn (T-SO-3): 'block' menolak simpan; 'warning' dikembalikan sebagai field warning non-blocking. */
+async function saleWarnings(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  tx: any,
+  tenantId: string,
+  clientId: string,
+  catalogIds: string[],
+): Promise<{ blocked?: string; warning?: string }> {
+  const warnings: string[] = []
+  const clientRow = await tx.query.clients.findFirst({
+    where: and(eq(clients.id, clientId), eq(clients.tenantId, tenantId), isNull(clients.deletedAt)),
+    columns: { saleWarn: true, name: true },
+  })
+  if (clientRow?.saleWarn === 'block') return { blocked: 'Partner terblokir untuk penjualan' }
+  if (clientRow?.saleWarn === 'warning') warnings.push(`Partner ${clientRow.name ?? ''} ditandai warning untuk penjualan`.trim())
+
+  const uniqueCatalog = [...new Set(catalogIds.filter(Boolean))]
+  if (uniqueCatalog.length > 0) {
+    const rows = await tx
+      .select({ id: catalogItems.id, itemCode: catalogItems.itemCode, saleWarn: catalogItems.saleWarn })
+      .from(catalogItems)
+      .where(and(inArray(catalogItems.id, uniqueCatalog), eq(catalogItems.tenantId, tenantId)))
+    for (const r of rows) {
+      if (r.saleWarn === 'block') return { blocked: `Produk ${r.itemCode} terblokir untuk penjualan` }
+      if (r.saleWarn === 'warning') warnings.push(`Produk ${r.itemCode} ditandai warning untuk penjualan`)
+    }
+  }
+  return warnings.length > 0 ? { warning: warnings.join('; ') } : {}
+}
+
 async function quotationWithItems(id: string) {
   const quotation = await db.query.quotations.findFirst({
     where: eq(quotations.id, id),
   })
   if (!quotation) return null
   const items = await db.select().from(quotationItems).where(eq(quotationItems.quotationId, id))
-  return { ...quotation, items }
+  return { ...quotation, invoiceStatus: invoiceStatusOf(quotation), items }
 }
 
 /** Error berstatus HTTP yang dilempar dari dalam transaksi untuk rollback + pemetaan respons. */
@@ -161,11 +199,11 @@ quotationRouter.get('/', async (c) => {
     const nameById = new Map(
       (await db.select({ id: tenants.id, name: tenants.name }).from(tenants)).map((t: any) => [t.id, t.name]),
     )
-    const enriched = (data as any[]).map((q) => ({ ...q, tenantName: nameById.get(q.tenantId) ?? null }))
+    const enriched = (data as any[]).map((q) => ({ ...q, tenantName: nameById.get(q.tenantId) ?? null, invoiceStatus: invoiceStatusOf(q) }))
     return c.json(paginated('quotations', enriched, totalRows[0]?.total ?? 0, { page, limit, offset }))
   }
 
-  return c.json(paginated('quotations', data, totalRows[0]?.total ?? 0, { page, limit, offset }))
+  return c.json(paginated('quotations', data.map((q: any) => ({ ...q, invoiceStatus: invoiceStatusOf(q) })), totalRows[0]?.total ?? 0, { page, limit, offset }))
 })
 
 quotationRouter.get('/stats', async (c) => {
@@ -215,6 +253,9 @@ quotationRouter.post('/', validate(createQuotationSchema, 'json'), async (c) => 
     where: and(eq(clients.id, body.clientId), eq(clients.tenantId, tenant.tenantId), isNull(clients.deletedAt)),
   })
   if (!clientRow) return c.json({ error: 'Client not found in this tenant' }, 400)
+
+  const createWarn = await saleWarnings(db, tenant.tenantId, body.clientId, body.items.map((i) => i.catalogItemId).filter(Boolean) as string[])
+  if (createWarn.blocked) return c.json({ error: createWarn.blocked }, 400)
 
   try {
     const createdId = await db.transaction(async (tx) => {
@@ -294,7 +335,7 @@ quotationRouter.post('/', validate(createQuotationSchema, 'json'), async (c) => 
       recordId: createdId,
       newValues: { quotationNumber: result?.quotationNumber, clientId: result?.clientId, grandTotal: result?.grandTotal, status: result?.status },
     })
-    return c.json({ quotation: result }, 201)
+    return c.json({ quotation: result, ...(createWarn.warning ? { warning: createWarn.warning } : {}) }, 201)
   } catch (err) {
     if (err instanceof HttpError) return c.json({ error: err.message }, err.status)
     throw err
@@ -317,7 +358,7 @@ quotationRouter.patch('/:id', validate(updateQuotationSchema, 'json'), async (c)
 
   // Terkunci setelah accepted/terkonversi: perubahan harga tidak boleh mengubah
   // dokumen yang sudah disepakati atau invoice yang sudah terbit darinya.
-  if (existing.status === 'accepted' || existing.status === 'converted_to_invoice') {
+  if (existing.status === 'accepted' || existing.status === 'confirmed' || existing.status === 'locked' || existing.status === 'converted_to_invoice') {
     return c.json({ error: 'Quotation sudah accepted/terkonversi dan tidak dapat diubah' }, 409)
   }
 
@@ -326,14 +367,21 @@ quotationRouter.patch('/:id', validate(updateQuotationSchema, 'json'), async (c)
       where: and(eq(clients.id, body.clientId), eq(clients.tenantId, tenant.tenantId), isNull(clients.deletedAt)),
     })
     if (!clientRow) return c.json({ error: 'Client not found in this tenant' }, 400)
+    if (clientRow.saleWarn === 'block') {
+      return c.json({ error: 'Partner terblokir untuk penjualan' }, 400)
+    }
   }
 
+  let patchWarning: string | undefined
   try {
     const updatedId = await db.transaction(async (tx) => {
       let lineCents: bigint[] | null = null
       let lineTaxCents: bigint[] | null = null
       let taxCodes = new Map<string, TaxCodeRow>()
       if (body.items) {
+        const warnCheck = await saleWarnings(tx, tenant.tenantId, body.clientId ?? existing.clientId, body.items.map((i) => i.catalogItemId).filter(Boolean) as string[])
+        if (warnCheck.blocked) throw new HttpError(400, warnCheck.blocked)
+        patchWarning = warnCheck.warning
         const providedCatalogIds = [...new Set(body.items.map((i) => i.catalogItemId).filter(Boolean) as string[])]
         if (providedCatalogIds.length > 0) {
           const owned = await tx
@@ -402,7 +450,7 @@ quotationRouter.patch('/:id', validate(updateQuotationSchema, 'json'), async (c)
       return updated.id
     })
 
-    return c.json({ quotation: await quotationWithItems(updatedId) })
+    return c.json({ quotation: await quotationWithItems(updatedId), ...(patchWarning ? { warning: patchWarning } : {}) })
   } catch (err) {
     if (err instanceof HttpError) return c.json({ error: err.message }, err.status)
     throw err
@@ -413,7 +461,7 @@ quotationRouter.patch('/:id', validate(updateQuotationSchema, 'json'), async (c)
 // RACI approval from position level >= 60 (Project Lead / setara).
 // Submit (draft → pending_approval) and other transitions need crm:write.
 const updateQuotationStatusSchema = z.object({
-  status: z.enum(['draft', 'pending_approval', 'sent', 'accepted', 'declined', 'expired', 'converted_to_invoice']),
+  status: z.enum(['draft', 'pending_approval', 'sent', 'accepted', 'confirmed', 'locked', 'declined', 'expired', 'converted_to_invoice']),
   rejectionReason: z.string().optional(),
 })
 
@@ -434,6 +482,9 @@ quotationRouter.post('/:id/status', validate(updateQuotationStatusSchema, 'json'
     draft: ['pending_approval'],
     pending_approval: ['sent', 'accepted', 'draft'],
     sent: ['accepted', 'declined'],
+    accepted: ['confirmed'],
+    confirmed: ['locked'],
+    locked: ['confirmed'],
     declined: [],
     expired: [],
     converted_to_invoice: [],
@@ -493,7 +544,7 @@ quotationRouter.post('/:id/status', validate(updateQuotationStatusSchema, 'json'
     oldValues: { status: existing.status },
     newValues: { status: updated.status, ...(rejectionReason ? { rejectionReason } : {}) },
   })
-  return c.json({ quotation: updated })
+  return c.json({ quotation: { ...updated, invoiceStatus: invoiceStatusOf(updated) } })
 })
 
 // Explicit approve endpoint for the RACI queue (draft → pending_approval / sent).
@@ -543,133 +594,160 @@ quotationRouter.post(
       recordId: updated.id,
       newValues: { approved: body.approved, status: updated.status },
     })
-    return c.json({ quotation: updated })
+    return c.json({ quotation: { ...updated, invoiceStatus: invoiceStatusOf(updated) } })
   },
 )
+
+async function runConversion(tenantId: string, userId: string, id: string) {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const ymd = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+
+  return db.transaction(async (tx) => {
+    const lockedRows = await tx.execute(sql`
+      select id, client_id, status, subtotal, discount_amount, tax_amount, grand_total, notes, converted_invoice_id
+      from quotations
+      where id = ${id} and tenant_id = ${tenantId}
+      for update
+    `)
+    const q = (lockedRows as unknown as Array<Record<string, unknown>>)[0] as {
+      id: string; client_id: string; status: string; subtotal: string;
+      discount_amount: string; tax_amount: string; grand_total: string;
+      notes: string | null; converted_invoice_id: string | null
+    } | undefined
+    if (!q) throw new HttpError(404, 'Quotation not found')
+    if (q.converted_invoice_id) throw new HttpError(409, 'Quotation already converted to invoice')
+    if (q.status !== 'accepted' && q.status !== 'confirmed' && q.status !== 'locked') {
+      throw new HttpError(400, 'Quotation must be accepted or confirmed first')
+    }
+
+    const clientRow = await tx.query.clients.findFirst({
+      where: and(eq(clients.id, q.client_id), eq(clients.tenantId, tenantId), isNull(clients.deletedAt)),
+      columns: { id: true },
+    })
+    if (!clientRow) throw new HttpError(400, 'Client not found in this tenant')
+
+    const items = await tx.select().from(quotationItems).where(eq(quotationItems.quotationId, q.id))
+    if (items.length === 0) throw new HttpError(400, 'Quotation has no items')
+
+    const catalogIds = [...new Set(items.map((i) => i.catalogItemId).filter(Boolean) as string[])]
+    const ownedCatalog = new Set<string>()
+    if (catalogIds.length > 0) {
+      const rows = await tx
+        .select({ id: catalogItems.id })
+        .from(catalogItems)
+        .where(and(inArray(catalogItems.id, catalogIds), eq(catalogItems.tenantId, tenantId)))
+      for (const r of rows) ownedCatalog.add(r.id)
+    }
+
+    const taxIds = [...new Set(items.map((i) => i.taxCodeId).filter(Boolean) as string[])]
+    const ownedTax = new Set<string>()
+    if (taxIds.length > 0) {
+      const rows = await tx
+        .select({ id: financeTaxCodes.id })
+        .from(financeTaxCodes)
+        .where(and(inArray(financeTaxCodes.id, taxIds), eq(financeTaxCodes.tenantId, tenantId)))
+      for (const r of rows) ownedTax.add(r.id)
+    }
+
+    const lineCents = items.map((item) => lineAmountCents(item.quantity, item.unitPrice))
+    const subtotalCents = sumCents(lineCents)
+    const discountCents = toCents(q.discount_amount)
+    const hasLineTax = items.some((i) => i.taxCodeId || toCents(i.taxAmount) > 0n)
+    const taxCentsValue = hasLineTax ? sumCents(items.map((i) => toCents(i.taxAmount))) : toCents(q.tax_amount)
+    const grandCents = subtotalCents - discountCents + taxCentsValue
+
+    const now = new Date()
+    const invoiceNumber = await nextDocumentNumber(tx, tenantId, 'invoice', now)
+
+    const [inv] = await tx
+      .insert(invoices)
+      .values({
+        tenantId,
+        invoiceNumber,
+        clientId: q.client_id,
+        createdBy: userId,
+        issueDate: ymd(now),
+        dueDate: ymd(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 30)),
+        status: 'draft',
+        subtotal: fromCents(subtotalCents),
+        taxRate: derivedRatePercent(taxCentsValue, subtotalCents),
+        taxAmount: fromCents(taxCentsValue),
+        discountAmount: fromCents(discountCents),
+        grandTotal: fromCents(grandCents),
+        notes: q.notes,
+      })
+      .returning()
+
+    await tx.insert(invoiceItems).values(
+      items.map((item, i) => ({
+        invoiceId: inv.id,
+        catalogItemId: item.catalogItemId && ownedCatalog.has(item.catalogItemId) ? item.catalogItemId : null,
+        itemName: item.itemName,
+        description: item.description ?? null,
+        quantity: item.quantity,
+        unitPrice: quantizeMoney(item.unitPrice),
+        amount: fromCents(lineCents[i]),
+        taxCodeId: item.taxCodeId && ownedTax.has(item.taxCodeId) ? item.taxCodeId : null,
+        taxCodeSnapshot: item.taxCodeSnapshot ?? null,
+        taxRateSnapshot: item.taxRateSnapshot ?? null,
+        taxAmount: item.taxAmount,
+      })),
+    )
+
+    const claimed = await tx
+      .update(quotations)
+      .set({ status: 'converted_to_invoice', convertedInvoiceId: inv.id, updatedAt: new Date() })
+      .where(and(
+        eq(quotations.id, id),
+        eq(quotations.tenantId, tenantId),
+        inArray(quotations.status, ['accepted', 'confirmed', 'locked']),
+        isNull(quotations.convertedInvoiceId),
+      ))
+      .returning({ id: quotations.id })
+    if (claimed.length === 0) throw new HttpError(409, 'Quotation already converted to invoice')
+
+    return inv
+  })
+}
+
+const convertBatchSchema = z.object({ ids: z.array(z.string().uuid()).min(1).max(50) })
+
+quotationRouter.post('/convert-batch', validate(convertBatchSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const user = c.get('user')
+  const body = getValidated<typeof convertBatchSchema>(c, 'json')!
+
+  const results: Array<{ id: string; ok: boolean; invoiceId?: string; invoiceNumber?: string; error?: string; status?: number }> = []
+  for (const id of [...new Set(body.ids)]) {
+    try {
+      const invoice = await runConversion(tenant.tenantId, user.id, id)
+      await recordAudit(c, tenant.tenantId, {
+        action: 'quotation.convert_to_invoice',
+        module: 'crm',
+        recordId: id,
+        newValues: { invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber },
+      })
+      results.push({ id, ok: true, invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber })
+    } catch (err) {
+      if (err instanceof HttpError) {
+        results.push({ id, ok: false, error: err.message, status: err.status })
+      } else if ((err as { code?: string })?.code === '23505') {
+        results.push({ id, ok: false, error: 'Invoice number already exists', status: 409 })
+      } else {
+        throw err
+      }
+    }
+  }
+  return c.json({ results }, 201)
+})
 
 quotationRouter.post('/:id/convert-to-invoice', async (c) => {
   const tenant = c.get('tenant')
   const user = c.get('user')
   const { id } = c.req.param()
 
-  const pad = (n: number) => String(n).padStart(2, '0')
-  const ymd = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
-
   try {
-    const invoice = await db.transaction(async (tx) => {
-      // Statement pertama: kunci baris quotation (id + tenant) — serialisasi konversi per quotation.
-      const lockedRows = await tx.execute(sql`
-        select id, client_id, status, subtotal, discount_amount, tax_amount, grand_total, notes, converted_invoice_id
-        from quotations
-        where id = ${id} and tenant_id = ${tenant.tenantId}
-        for update
-      `)
-      const q = (lockedRows as unknown as Array<Record<string, unknown>>)[0] as {
-        id: string; client_id: string; status: string; subtotal: string;
-        discount_amount: string; tax_amount: string; grand_total: string;
-        notes: string | null; converted_invoice_id: string | null
-      } | undefined
-      if (!q) throw new HttpError(404, 'Quotation not found')
-      if (q.converted_invoice_id) throw new HttpError(409, 'Quotation already converted to invoice')
-      if (q.status !== 'accepted') throw new HttpError(400, 'Quotation must be accepted first')
-
-      // Client direvalidasi ulang pada saat konversi (tenant sama, belum terhapus).
-      const clientRow = await tx.query.clients.findFirst({
-        where: and(eq(clients.id, q.client_id), eq(clients.tenantId, tenant.tenantId), isNull(clients.deletedAt)),
-        columns: { id: true },
-      })
-      if (!clientRow) throw new HttpError(400, 'Client not found in this tenant')
-
-      const items = await tx.select().from(quotationItems).where(eq(quotationItems.quotationId, q.id))
-      if (items.length === 0) throw new HttpError(400, 'Quotation has no items')
-
-      // catalogItemId yang tidak lagi milik tenant ini dinetralkan, bukan menggagalkan konversi.
-      const catalogIds = [...new Set(items.map((i) => i.catalogItemId).filter(Boolean) as string[])]
-      const ownedCatalog = new Set<string>()
-      if (catalogIds.length > 0) {
-        const rows = await tx
-          .select({ id: catalogItems.id })
-          .from(catalogItems)
-          .where(and(inArray(catalogItems.id, catalogIds), eq(catalogItems.tenantId, tenant.tenantId)))
-        for (const r of rows) ownedCatalog.add(r.id)
-      }
-
-      // Tax code yang masih milik tenant ini dipertahankan rujukannya; snapshot
-      // kode/tarif/nominal disalin apa adanya agar riwayat tidak berubah oleh master.
-      const taxIds = [...new Set(items.map((i) => i.taxCodeId).filter(Boolean) as string[])]
-      const ownedTax = new Set<string>()
-      if (taxIds.length > 0) {
-        const rows = await tx
-          .select({ id: financeTaxCodes.id })
-          .from(financeTaxCodes)
-          .where(and(inArray(financeTaxCodes.id, taxIds), eq(financeTaxCodes.tenantId, tenant.tenantId)))
-        for (const r of rows) ownedTax.add(r.id)
-      }
-
-      // Total dihitung ulang dari items dalam cents. Bila quotation membawa snapshot
-      // pajak per line (P1), pajak header = Σ snapshot line; selain itu snapshot
-      // absolut header quotation dipertahankan (jalur legacy).
-      const lineCents = items.map((item) => lineAmountCents(item.quantity, item.unitPrice))
-      const subtotalCents = sumCents(lineCents)
-      const discountCents = toCents(q.discount_amount)
-      const hasLineTax = items.some((i) => i.taxCodeId || toCents(i.taxAmount) > 0n)
-      const taxCentsValue = hasLineTax ? sumCents(items.map((i) => toCents(i.taxAmount))) : toCents(q.tax_amount)
-      const grandCents = subtotalCents - discountCents + taxCentsValue
-
-      const now = new Date()
-      const invoiceNumber = await nextDocumentNumber(tx, tenant.tenantId, 'invoice', now)
-
-      const [inv] = await tx
-        .insert(invoices)
-        .values({
-          tenantId: tenant.tenantId,
-          invoiceNumber,
-          clientId: q.client_id,
-          createdBy: user.id,
-          issueDate: ymd(now),
-          dueDate: ymd(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 30)),
-          status: 'draft',
-          subtotal: fromCents(subtotalCents),
-          taxRate: derivedRatePercent(taxCentsValue, subtotalCents),
-          taxAmount: fromCents(taxCentsValue),
-          discountAmount: fromCents(discountCents),
-          grandTotal: fromCents(grandCents),
-          notes: q.notes,
-        })
-        .returning()
-
-      await tx.insert(invoiceItems).values(
-        items.map((item, i) => ({
-          invoiceId: inv.id,
-          catalogItemId: item.catalogItemId && ownedCatalog.has(item.catalogItemId) ? item.catalogItemId : null,
-          itemName: item.itemName,
-          description: item.description ?? null,
-          quantity: item.quantity,
-          unitPrice: quantizeMoney(item.unitPrice),
-          amount: fromCents(lineCents[i]),
-          taxCodeId: item.taxCodeId && ownedTax.has(item.taxCodeId) ? item.taxCodeId : null,
-          taxCodeSnapshot: item.taxCodeSnapshot ?? null,
-          taxRateSnapshot: item.taxRateSnapshot ?? null,
-          taxAmount: item.taxAmount,
-        })),
-      )
-
-      // Conditional update anti-double-convert: hanya quotation yang masih accepted
-      // dan belum terkonversi yang boleh ditandai. Nol baris → rollback seluruh transaksi.
-      const claimed = await tx
-        .update(quotations)
-        .set({ status: 'converted_to_invoice', convertedInvoiceId: inv.id, updatedAt: new Date() })
-        .where(and(
-          eq(quotations.id, id),
-          eq(quotations.tenantId, tenant.tenantId),
-          eq(quotations.status, 'accepted'),
-          isNull(quotations.convertedInvoiceId),
-        ))
-        .returning({ id: quotations.id })
-      if (claimed.length === 0) throw new HttpError(409, 'Quotation already converted to invoice')
-
-      return inv
-    })
+    const invoice = await runConversion(tenant.tenantId, user.id, id)
     await recordAudit(c, tenant.tenantId, {
       action: 'quotation.convert_to_invoice',
       module: 'crm',

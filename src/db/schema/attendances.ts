@@ -18,6 +18,8 @@ export const attendances = pgTable('attendances', {
   lateMinutes: integer('late_minutes').default(0).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  manualEditedAt: timestamp('manual_edited_at'),
+  manualEditedBy: uuid('manual_edited_by').references(() => users.id, { onDelete: 'set null' }),
   deletedAt: timestamp('deleted_at'),
 }, (table) => ({
   tenantUserDateUq: uniqueIndex('attendances_tenant_user_date_uq')

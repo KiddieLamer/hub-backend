@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { eq, and, desc, isNull, sql } from 'drizzle-orm'
+import { eq, and, desc, isNull, isNotNull, lte, sql } from 'drizzle-orm'
 import { db } from '../../../db'
 import { partnerContracts, clients, invoices, invoiceItems } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
@@ -39,6 +39,40 @@ function auditMeta(c: any) {
   return { ipAddress: c.req.header('x-forwarded-for') || c.req.header('x-real-ip') || null, userAgent: c.req.header('user-agent') || null }
 }
 
+
+const INTERVAL_MONTHS: Record<string, number> = { monthly: 1, quarterly: 3, yearly: 12 }
+
+function toYmdValue(v: unknown): string | null {
+  if (v === null || v === undefined) return null
+  if (v instanceof Date) {
+    const pad = (n: number) => String(n).padStart(2, '0')
+    return `${v.getUTCFullYear()}-${pad(v.getUTCMonth() + 1)}-${pad(v.getUTCDate())}`
+  }
+  const str = String(v).slice(0, 10)
+  return /^\d{4}-\d{2}-\d{2}$/.test(str) ? str : null
+}
+
+function todayYmd(): string {
+  const now = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+}
+
+function addMonthsToYmd(ymd: string, months: number): string {
+  const [y, m, d] = ymd.split('-').map(Number)
+  const target = new Date(Date.UTC(y, m - 1 + months, 1))
+  const lastDay = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${target.getUTCFullYear()}-${pad(target.getUTCMonth() + 1)}-${pad(Math.min(d, lastDay))}`
+}
+
+function addDaysToYmd(ymd: string, days: number): string {
+  const [y, m, d] = ymd.split('-').map(Number)
+  const dt = new Date(Date.UTC(y, m - 1, d + days))
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}`
+}
+
 const moneyString = z.string().regex(/^\d+(\.\d{1,2})?$/, 'Nominal harus desimal skala-2')
 
 const createContractSchema = z.object({
@@ -46,6 +80,8 @@ const createContractSchema = z.object({
   title: z.string().trim().min(1).max(255),
   billingType: z.enum(['fixed', 'recurring', 'usage']).default('fixed'),
   contractValue: moneyString,
+  billingInterval: z.enum(['monthly', 'quarterly', 'yearly']).optional(),
+  billingDueDays: z.number().int().min(0).max(365).optional(),
   startDate: z.string().optional(),
   endDate: z.string().optional(),
   description: z.string().max(5000).optional(),
@@ -69,11 +105,17 @@ async function assertClient(tx: Tx, tenantId: string, clientId: string) {
 
 type LockedContract = {
   id: string; clientId: string; title: string; contractValue: string; billedAmount: string; status: string
+  billingType: string; billingInterval: string | null; billingDueDays: number
+  nextBillingDate: string | null; lastGeneratedDate: string | null
+  startDate: string | null; endDate: string | null
 }
 
 async function lockContract(tx: Tx, tenantId: string, id: string): Promise<LockedContract | null> {
   const rows = await tx.execute(sql`
-    select id, client_id, title, contract_value, billed_amount, status from partner_contracts
+    select id, client_id, title, contract_value, billed_amount, status,
+           billing_type, billing_interval, billing_due_days,
+           next_billing_date, last_generated_date, start_date, end_date
+    from partner_contracts
     where id = ${id} and tenant_id = ${tenantId} and deleted_at is null
     for update
   `)
@@ -82,6 +124,13 @@ async function lockContract(tx: Tx, tenantId: string, id: string): Promise<Locke
   return {
     id: String(r.id), clientId: String(r.client_id), title: String(r.title),
     contractValue: String(r.contract_value), billedAmount: String(r.billed_amount), status: String(r.status),
+    billingType: String(r.billing_type),
+    billingInterval: (r.billing_interval as string | null) ?? null,
+    billingDueDays: typeof r.billing_due_days === 'number' ? r.billing_due_days : Number(r.billing_due_days ?? 30),
+    nextBillingDate: toYmdValue(r.next_billing_date),
+    lastGeneratedDate: toYmdValue(r.last_generated_date),
+    startDate: toYmdValue(r.start_date),
+    endDate: toYmdValue(r.end_date),
   }
 }
 
@@ -126,6 +175,8 @@ contractsRouter.post('/', validate(createContractSchema, 'json'), async (c) => {
         clientId: body.clientId,
         title: body.title,
         billingType: body.billingType,
+        billingInterval: body.billingType === 'recurring' ? (body.billingInterval ?? 'monthly') : (body.billingInterval ?? null),
+        billingDueDays: body.billingDueDays ?? 30,
         contractValue: body.contractValue,
         billedAmount: '0.00',
         startDate: body.startDate ?? null,
@@ -163,8 +214,12 @@ contractsRouter.patch('/:id/status', validate(contractStatusSchema, 'json'), asy
       if (!(CONTRACT_TRANSITIONS[row.status] ?? []).includes(body.status)) {
         throw new ContractError(409, `Transisi ${row.status} ke ${body.status} tidak diizinkan`)
       }
+      const seedPatch: Partial<typeof partnerContracts.$inferInsert> =
+        body.status === 'active' && row.billingType === 'recurring' && !row.nextBillingDate
+          ? { nextBillingDate: row.startDate ?? todayYmd() }
+          : {}
       const [out] = await tx.update(partnerContracts)
-        .set({ status: body.status, updatedAt: new Date() })
+        .set({ status: body.status, ...seedPatch, updatedAt: new Date() })
         .where(eq(partnerContracts.id, id))
         .returning()
       await recordAuditTx(tx, tenant.tenantId, authUser.id, {
@@ -186,6 +241,186 @@ const generateInvoiceSchema = z.object({
   dueDate: z.string().min(1),
 })
 
+type GenerateOptions = {
+  amount?: string
+  issueDate: string
+  dueDate: string
+  auditAction?: string
+  auditExtra?: Record<string, unknown>
+}
+
+/**
+ * Inti generate invoice kontrak bersama (T-REC-2): endpoint manual dan
+ * run-recurrence memakai jalur terkunci yang sama — lock baris kontrak,
+ * jaga sisa nilai di server (R2), invoice draft tertaut kontrak,
+ * billed_amount naik, audit dalam transaksi yang sama.
+ * Pemanggil wajib sudah membuka transaksi; fungsi ini tidak membuka
+ * transaksi sendiri.
+ */
+async function runGenerateInvoice(
+  tx: Tx,
+  tenantId: string,
+  userId: string,
+  contractId: string,
+  opts: GenerateOptions,
+  meta: ReturnType<typeof auditMeta>,
+) {
+  const row = await lockContract(tx, tenantId, contractId)
+  if (!row) throw new ContractError(404, 'Contract not found')
+  if (row.status !== 'active') {
+    throw new ContractError(409, `Kontrak berstatus ${row.status} tidak dapat membuat invoice`)
+  }
+
+  const remaining = toCents(row.contractValue) - toCents(row.billedAmount)
+  const amountCents = opts.amount !== undefined ? toCents(opts.amount) : remaining
+  if (amountCents <= 0n) throw new ContractError(400, 'Jumlah invoice harus lebih dari nol')
+  if (amountCents > remaining) {
+    throw new ContractError(400, 'Jumlah invoice melebihi sisa nilai kontrak')
+  }
+
+  const invoiceNumber = await nextDocumentNumber(tx, tenantId, 'invoice', new Date())
+  const [inv] = await tx.insert(invoices).values({
+    tenantId,
+    invoiceNumber,
+    clientId: row.clientId,
+    partnerContractId: row.id,
+    createdBy: userId,
+    issueDate: opts.issueDate,
+    dueDate: opts.dueDate,
+    status: 'draft',
+    subtotal: fromCents(amountCents),
+    taxRate: '0.00',
+    taxAmount: '0.00',
+    discountAmount: '0.00',
+    grandTotal: fromCents(amountCents),
+  }).returning()
+
+  await tx.insert(invoiceItems).values({
+    invoiceId: inv.id,
+    itemName: row.title,
+    quantity: '1.00',
+    unitPrice: fromCents(amountCents),
+    amount: fromCents(amountCents),
+    taxRateSnapshot: '0.00',
+    taxAmount: '0.00',
+  })
+
+  const newBilled = toCents(row.billedAmount) + amountCents
+  await tx.update(partnerContracts)
+    .set({ billedAmount: fromCents(newBilled), updatedAt: new Date() })
+    .where(eq(partnerContracts.id, contractId))
+
+  await recordAuditTx(tx, tenantId, userId, {
+    action: opts.auditAction ?? 'contract.generate_invoice', module: 'finance', recordId: contractId,
+    oldValues: { billedAmount: row.billedAmount },
+    newValues: {
+      invoiceId: inv.id, invoiceNumber, amount: fromCents(amountCents), billedAmount: fromCents(newBilled),
+      ...(opts.auditExtra ?? {}),
+    },
+  }, meta)
+
+  return { invoice: inv, billedAmount: fromCents(newBilled), remainingAfter: remaining - amountCents }
+}
+
+// Recurrence terjadwal (T-REC-2, pola HR run-transitions): satu
+// transaksi per kontrak due. R5: bila scheduler telat beberapa
+// periode, hanya satu invoice untuk periode terbaru yang jatuh tempo
+// yang diterbitkan; periode terlewat dicatat sebagai drift di audit,
+// tidak dibanjiri invoice mundur.
+contractsRouter.post('/run-recurrence', async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const today = todayYmd()
+
+  const dueRows = await db.select({ id: partnerContracts.id })
+    .from(partnerContracts)
+    .where(and(
+      eq(partnerContracts.tenantId, tenant.tenantId),
+      eq(partnerContracts.status, 'active'),
+      eq(partnerContracts.billingType, 'recurring'),
+      isNotNull(partnerContracts.nextBillingDate),
+      lte(partnerContracts.nextBillingDate, today),
+      isNull(partnerContracts.deletedAt),
+    ))
+    .orderBy(partnerContracts.nextBillingDate)
+    .limit(200)
+
+  type RecurrenceResult = {
+    id: string; ok: boolean; skipped?: boolean; reason?: string
+    invoiceId?: string; invoiceNumber?: string; periodDate?: string; driftPeriods?: number
+    error?: string; status?: number
+  }
+  const results: RecurrenceResult[] = []
+
+  for (const due of dueRows) {
+    try {
+      const res = await db.transaction(async (tx) => {
+        const locked = await lockContract(tx, tenant.tenantId, due.id)
+        if (!locked) return { id: due.id, ok: false, skipped: true, reason: 'not-found' } as RecurrenceResult
+        if (locked.status !== 'active' || locked.billingType !== 'recurring' || !locked.nextBillingDate) {
+          return { id: due.id, ok: false, skipped: true, reason: 'not-eligible' } as RecurrenceResult
+        }
+        // Run konkuren lain sudah memajukan jadwal dalam transaksinya.
+        if (locked.nextBillingDate > today) {
+          return { id: due.id, ok: false, skipped: true, reason: 'not-due' } as RecurrenceResult
+        }
+        if (locked.endDate && locked.nextBillingDate > locked.endDate) {
+          return { id: due.id, ok: false, skipped: true, reason: 'past-contract-end' } as RecurrenceResult
+        }
+
+        const remaining = toCents(locked.contractValue) - toCents(locked.billedAmount)
+        if (remaining <= 0n) {
+          await tx.update(partnerContracts)
+            .set({ nextBillingDate: null, updatedAt: new Date() })
+            .where(eq(partnerContracts.id, due.id))
+          return { id: due.id, ok: false, skipped: true, reason: 'fully-billed' } as RecurrenceResult
+        }
+
+        const months = INTERVAL_MONTHS[locked.billingInterval ?? 'monthly'] ?? 1
+        let period = locked.nextBillingDate
+        let driftPeriods = 0
+        let candidate = addMonthsToYmd(period, months)
+        while (candidate <= today) {
+          period = candidate
+          driftPeriods += 1
+          candidate = addMonthsToYmd(period, months)
+        }
+
+        const generated = await runGenerateInvoice(tx, tenant.tenantId, authUser.id, due.id, {
+          issueDate: period,
+          dueDate: addDaysToYmd(period, locked.billingDueDays ?? 30),
+          auditAction: 'contract.recurrence_generate',
+          auditExtra: { periodDate: period, driftPeriods, skippedPeriods: driftPeriods },
+        }, auditMeta(c))
+
+        const exhausted = generated.remainingAfter <= 0n
+        await tx.update(partnerContracts)
+          .set({
+            lastGeneratedDate: period,
+            nextBillingDate: exhausted ? null : addMonthsToYmd(period, months),
+            updatedAt: new Date(),
+          })
+          .where(eq(partnerContracts.id, due.id))
+
+        return {
+          id: due.id, ok: true,
+          invoiceId: generated.invoice.id, invoiceNumber: generated.invoice.invoiceNumber,
+          periodDate: period, driftPeriods,
+        } as RecurrenceResult
+      })
+      results.push(res)
+    } catch (e) {
+      if (e instanceof ContractError) {
+        results.push({ id: due.id, ok: false, error: e.message, status: e.status })
+      } else {
+        throw e
+      }
+    }
+  }
+
+  return c.json({ results, processed: results.length }, 200)
+})
+
 contractsRouter.post('/:id/generate-invoice', validate(generateInvoiceSchema, 'json'), async (c) => {
   const tenant = c.get('tenant')
   const authUser = c.get('user')
@@ -198,58 +433,12 @@ contractsRouter.post('/:id/generate-invoice', validate(generateInvoiceSchema, 'j
 
   try {
     const result = await db.transaction(async (tx) => {
-      const row = await lockContract(tx, tenant.tenantId, id)
-      if (!row) throw new ContractError(404, 'Contract not found')
-      if (row.status !== 'active') {
-        throw new ContractError(409, `Kontrak berstatus ${row.status} tidak dapat membuat invoice`)
-      }
-
-      const remaining = toCents(row.contractValue) - toCents(row.billedAmount)
-      const amountCents = body.amount !== undefined ? toCents(body.amount) : remaining
-      if (amountCents <= 0n) throw new ContractError(400, 'Jumlah invoice harus lebih dari nol')
-      if (amountCents > remaining) {
-        throw new ContractError(400, 'Jumlah invoice melebihi sisa nilai kontrak')
-      }
-
-      const invoiceNumber = await nextDocumentNumber(tx, tenant.tenantId, 'invoice', new Date())
-      const [inv] = await tx.insert(invoices).values({
-        tenantId: tenant.tenantId,
-        invoiceNumber,
-        clientId: row.clientId,
-        partnerContractId: row.id,
-        createdBy: authUser.id,
+      const generated = await runGenerateInvoice(tx, tenant.tenantId, authUser.id, id, {
+        amount: body.amount,
         issueDate: body.issueDate,
         dueDate: body.dueDate,
-        status: 'draft',
-        subtotal: fromCents(amountCents),
-        taxRate: '0.00',
-        taxAmount: '0.00',
-        discountAmount: '0.00',
-        grandTotal: fromCents(amountCents),
-      }).returning()
-
-      await tx.insert(invoiceItems).values({
-        invoiceId: inv.id,
-        itemName: row.title,
-        quantity: '1.00',
-        unitPrice: fromCents(amountCents),
-        amount: fromCents(amountCents),
-        taxRateSnapshot: '0.00',
-        taxAmount: '0.00',
-      })
-
-      const newBilled = toCents(row.billedAmount) + amountCents
-      await tx.update(partnerContracts)
-        .set({ billedAmount: fromCents(newBilled), updatedAt: new Date() })
-        .where(eq(partnerContracts.id, id))
-
-      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
-        action: 'contract.generate_invoice', module: 'finance', recordId: id,
-        oldValues: { billedAmount: row.billedAmount },
-        newValues: { invoiceId: inv.id, invoiceNumber, amount: fromCents(amountCents), billedAmount: fromCents(newBilled) },
       }, auditMeta(c))
-
-      return { invoice: inv, billedAmount: fromCents(newBilled) }
+      return { invoice: generated.invoice, billedAmount: generated.billedAmount }
     })
     return c.json(result, 201)
   } catch (e) {
