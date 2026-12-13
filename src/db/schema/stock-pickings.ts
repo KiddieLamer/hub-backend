@@ -4,6 +4,7 @@ import { users } from './users'
 import { catalogItems } from './catalog-items'
 import { catalogLocations } from './catalog-locations'
 import { stockReservations } from './stock-reservations'
+import { quotations } from './quotations'
 
 /**
  * V1 Stock Picking (keputusan Q7): GR existing tetap satu-langkah;
@@ -17,6 +18,7 @@ export const stockPickings = pgTable('stock_pickings', {
   pickingNumber: varchar('picking_number', { length: 100 }).notNull(),
   type: varchar('type', { length: 20 }).notNull(), // receipt | delivery | internal
   origin: varchar('origin', { length: 100 }),
+  quotationId: uuid('quotation_id').references(() => quotations.id, { onDelete: 'set null' }),
   partnerId: uuid('partner_id'),
   scheduledDate: date('scheduled_date'),
   backorderOfId: uuid('backorder_of_id').references((): any => stockPickings.id, { onDelete: 'set null' }),

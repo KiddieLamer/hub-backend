@@ -2,10 +2,11 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { eq, and, or, ilike, count, isNull, inArray, sql, type SQL } from 'drizzle-orm'
 import { db } from '../../../db'
-import { quotations, quotationItems, invoices, invoiceItems, projects, tenants, clients, catalogItems, financeTaxCodes, tenantMembers } from '../../../db/schema'
+import { quotations, quotationItems, invoices, invoiceItems, projects, tenants, clients, catalogItems, financeTaxCodes, tenantMembers, stockPickings, stockPickingMoves } from '../../../db/schema'
 import { toCents, fromCents, lineAmountCents, taxCents, quantizeMoney, sumCents, derivedRatePercent } from '../../../lib/money'
 import { nextDocumentNumber } from '../../../lib/document-sequences'
-import { recordAudit } from '../../../lib/audit'
+import { recordAudit, recordAuditTx } from '../../../lib/audit'
+import { mailerConfigured, sendMail } from '../../../lib/mailer'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccessExcept, hasModulePermission } from '../../../middleware/rbac'
 import { requireApprover, checkApprover } from '../../../lib/approvals'
@@ -74,7 +75,44 @@ async function quotationWithItems(id: string) {
   })
   if (!quotation) return null
   const items = await db.select().from(quotationItems).where(eq(quotationItems.quotationId, id))
-  return { ...quotation, invoiceStatus: invoiceStatusOf(quotation), items }
+
+  // Delivered per line dari picking delivery yang tertaut SO ini
+  // (tidak termasuk picking cancelled).
+  const deliveryRows = await db
+    .select({ catalogItemId: stockPickingMoves.catalogItemId, quantityDone: stockPickingMoves.quantityDone })
+    .from(stockPickingMoves)
+    .innerJoin(stockPickings, eq(stockPickings.id, stockPickingMoves.pickingId))
+    .where(and(
+      eq(stockPickings.quotationId, id),
+      eq(stockPickings.tenantId, quotation.tenantId),
+      eq(stockPickings.type, 'delivery'),
+    ))
+  const deliveredByItem = new Map<string, number>()
+  let deliveryCount = 0
+  const seenPickings = new Set<string>()
+  for (const r of deliveryRows) {
+    deliveredByItem.set(r.catalogItemId, (deliveredByItem.get(r.catalogItemId) ?? 0) + r.quantityDone)
+  }
+  const pickingRows = await db.select({ id: stockPickings.id }).from(stockPickings)
+    .where(and(
+      eq(stockPickings.quotationId, id),
+      eq(stockPickings.tenantId, quotation.tenantId),
+      eq(stockPickings.type, 'delivery'),
+    ))
+  deliveryCount = pickingRows.length
+  void seenPickings
+
+  return {
+    ...quotation,
+    invoiceStatus: invoiceStatusOf(quotation),
+    deliveryCount,
+    items: items.map((item) => ({
+      ...item,
+      deliveredQuantity: item.catalogItemId
+        ? String(deliveredByItem.get(item.catalogItemId) ?? 0)
+        : '0',
+    })),
+  }
 }
 
 /** Error berstatus HTTP yang dilempar dari dalam transaksi untuk rollback + pemetaan respons. */
@@ -619,6 +657,72 @@ quotationRouter.post(
     return c.json({ quotation: { ...updated, invoiceStatus: invoiceStatusOf(updated) } })
   },
 )
+
+
+quotationRouter.post('/:id/send-email', async (c) => {
+  const tenant = c.get('tenant')
+  const user = c.get('user')
+  const { id } = c.req.param()
+
+  const quotation = await db.query.quotations.findFirst({
+    where: and(eq(quotations.id, id), eq(quotations.tenantId, tenant.tenantId)),
+  })
+  if (!quotation) return c.json({ error: 'Quotation not found' }, 404)
+  if (!['draft', 'pending_approval', 'sent'].includes(quotation.status)) {
+    return c.json({ error: `Quotation berstatus ${quotation.status} tidak dapat dikirim email` }, 409)
+  }
+
+  const client = await db.query.clients.findFirst({
+    where: and(eq(clients.id, quotation.clientId), eq(clients.tenantId, tenant.tenantId)),
+    columns: { billingEmail: true, picEmail: true, name: true },
+  })
+  const to = client?.billingEmail || client?.picEmail
+  if (!to) return c.json({ error: 'Client tidak memiliki email (billingEmail/picEmail)' }, 400)
+
+  if (!mailerConfigured()) {
+    return c.json({ error: 'Email belum dikonfigurasi (isi SMTP_HOST dan MAIL_FROM di server)' }, 503)
+  }
+
+  const detail = await quotationWithItems(id)
+  const linesText = (detail?.items ?? [])
+    .map((i: any) => `- ${i.itemName} x${i.quantity} @ ${i.unitPrice} = ${i.amount}`)
+    .join('\n')
+  const subject = `Quotation ${quotation.quotationNumber} dari Hub`
+  const text = [
+    `Yth. ${client?.name ?? 'Customer'},`,
+    '',
+    `Berikut quotation ${quotation.quotationNumber} (${quotation.title}):`,
+    linesText,
+    '',
+    `Total: ${quotation.grandTotal}`,
+    `Berlaku sampai: ${quotation.validUntil}`,
+    `Payment terms: ${quotation.paymentTerm ?? '30d'}`,
+    '',
+    'Terima kasih.',
+  ].join('\n')
+
+  let messageId: string
+  try {
+    messageId = (await sendMail({ to, subject, text })).messageId
+  } catch (e) {
+    return c.json({ error: `Gagal mengirim email: ${e instanceof Error ? e.message : 'error tidak dikenal'}` }, 502)
+  }
+
+  const updated = await db.transaction(async (tx) => {
+    const nextStatus = quotation.status === 'sent' ? 'sent' : 'sent'
+    const [row] = await tx.update(quotations)
+      .set({ status: nextStatus, updatedAt: new Date() })
+      .where(and(eq(quotations.id, id), eq(quotations.tenantId, tenant.tenantId)))
+      .returning()
+    await recordAuditTx(tx, tenant.tenantId, user.id, {
+      action: 'quotation.send_email', module: 'crm', recordId: id,
+      newValues: { to, subject, messageId, status: nextStatus },
+    }, { ipAddress: c.req.header('x-forwarded-for') || c.req.header('x-real-ip') || null, userAgent: c.req.header('user-agent') || null })
+    return row
+  })
+
+  return c.json({ ok: true, to, subject, messageId, status: updated.status })
+})
 
 async function runConversion(tenantId: string, userId: string, id: string) {
   const pad = (n: number) => String(n).padStart(2, '0')

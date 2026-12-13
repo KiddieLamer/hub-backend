@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { eq, and, desc, sql } from 'drizzle-orm'
 import { db } from '../../../db'
-import { stockPickings, stockPickingMoves, catalogItems, catalogLocations, clients } from '../../../db/schema'
+import { stockPickings, stockPickingMoves, catalogItems, catalogLocations, clients , quotations } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
@@ -85,6 +85,7 @@ const createPickingSchema = z.object({
   type: z.enum(['receipt', 'delivery', 'internal']),
   origin: z.string().max(100).optional(),
   partnerId: z.string().uuid().nullable().optional(),
+  quotationId: z.string().uuid().nullable().optional(),
   scheduledDate: z.string().optional(),
   lines: z.array(z.object({
     catalogItemId: z.string().uuid(),
@@ -107,6 +108,13 @@ pickingsRouter.post('/', validate(createPickingSchema, 'json'), async (c) => {
           columns: { id: true },
         })
         if (!partner) throw new PickingError(404, 'Partner not found in this tenant')
+      }
+      if (body.quotationId) {
+        const quotation = await tx.query.quotations.findFirst({
+          where: and(eq(quotations.id, body.quotationId), eq(quotations.tenantId, tenant.tenantId)),
+          columns: { id: true },
+        })
+        if (!quotation) throw new PickingError(404, 'Quotation not found in this tenant')
       }
 
       const itemIds = [...new Set(body.lines.map((l) => l.catalogItemId))]
@@ -148,6 +156,7 @@ pickingsRouter.post('/', validate(createPickingSchema, 'json'), async (c) => {
         type: body.type,
         origin: body.origin ?? null,
         partnerId: body.partnerId ?? null,
+        quotationId: body.quotationId ?? null,
         scheduledDate: body.scheduledDate ?? null,
         createdBy: authUser.id,
       }).returning()
