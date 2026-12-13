@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { eq, and, ne, isNull, count } from 'drizzle-orm'
 import { db } from '../../db'
-import { tenants, tenantMembers, users } from '../../db/schema'
+import { tenants, tenantMembers, users, financeTaxCodes } from '../../db/schema'
 import { TENANT_CATEGORIES, normalizeCategory, seedTenantTemplate } from '../../lib/tenant-templates'
 import { authMiddleware, type Variables as AuthVariables } from '../../middleware/auth'
 import { requireHubAdmin } from '../../middleware/platform'
@@ -59,6 +59,12 @@ const updateTenantSchema = z.object({
   docSecondaryColor: z.string().regex(/^#[0-9a-fA-F]{6}$/, 'Warna sekunder harus hex #RRGGBB').optional(),
   docTagline: z.string().max(255).nullable().optional(),
   docFooter: z.string().max(1000).nullable().optional(),
+  defaultSaleTaxId: z.string().uuid().nullable().optional(),
+  defaultPurchaseTaxId: z.string().uuid().nullable().optional(),
+  quotationValidityDays: z.number().int().min(0).max(365).optional(),
+  saleWarningsEnabled: z.boolean().optional(),
+  lockConfirmedSales: z.boolean().optional(),
+  showMargins: z.boolean().optional(),
   gmapLink: z.string().optional(),
   gdriveLink: z.string().optional(),
   tiktokUrl: z.string().url().optional().nullable(),
@@ -234,6 +240,15 @@ tenantsRouter.patch('/current', validate(updateTenantSchema, 'json'), async (c) 
   }
 
   const body = getValidated<typeof updateTenantSchema>(c, 'json')!
+
+  for (const [field, taxId] of [['defaultSaleTaxId', body.defaultSaleTaxId], ['defaultPurchaseTaxId', body.defaultPurchaseTaxId]] as const) {
+    if (taxId) {
+      const [tax] = await db.select({ id: financeTaxCodes.id }).from(financeTaxCodes)
+        .where(and(eq(financeTaxCodes.id, taxId), eq(financeTaxCodes.tenantId, user.currentTenantId)))
+        .limit(1)
+      if (!tax) return c.json({ error: `${field} tidak ditemukan di tenant ini` }, 400)
+    }
+  }
 
   const [updated] = await db
     .update(tenants)

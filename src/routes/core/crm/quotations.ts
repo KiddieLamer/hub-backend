@@ -48,13 +48,19 @@ async function saleWarnings(
   clientId: string,
   catalogIds: string[],
 ): Promise<{ blocked?: string; warning?: string }> {
+  const tenantSettings = await tx.query.tenants.findFirst({
+    where: eq(tenants.id, tenantId),
+    columns: { saleWarningsEnabled: true },
+  })
+  const warningsEnabled = tenantSettings?.saleWarningsEnabled !== false
+
   const warnings: string[] = []
   const clientRow = await tx.query.clients.findFirst({
     where: and(eq(clients.id, clientId), eq(clients.tenantId, tenantId), isNull(clients.deletedAt)),
     columns: { saleWarn: true, name: true },
   })
   if (clientRow?.saleWarn === 'block') return { blocked: 'Partner terblokir untuk penjualan' }
-  if (clientRow?.saleWarn === 'warning') warnings.push(`Partner ${clientRow.name ?? ''} ditandai warning untuk penjualan`.trim())
+  if (warningsEnabled && clientRow?.saleWarn === 'warning') warnings.push(`Partner ${clientRow.name ?? ''} ditandai warning untuk penjualan`.trim())
 
   const uniqueCatalog = [...new Set(catalogIds.filter(Boolean))]
   if (uniqueCatalog.length > 0) {
@@ -64,7 +70,7 @@ async function saleWarnings(
       .where(and(inArray(catalogItems.id, uniqueCatalog), eq(catalogItems.tenantId, tenantId)))
     for (const r of rows) {
       if (r.saleWarn === 'block') return { blocked: `Produk ${r.itemCode} terblokir untuk penjualan` }
-      if (r.saleWarn === 'warning') warnings.push(`Produk ${r.itemCode} ditandai warning untuk penjualan`)
+      if (warningsEnabled && r.saleWarn === 'warning') warnings.push(`Produk ${r.itemCode} ditandai warning untuk penjualan`)
     }
   }
   return warnings.length > 0 ? { warning: warnings.join('; ') } : {}
@@ -323,10 +329,16 @@ quotationRouter.post('/', validate(createQuotationSchema, 'json'), async (c) => 
 
       // Pajak per line (P1): bila ada item berkode, pajak header = Σ pajak line berkode
       // (snapshot tarif saat dibuat); selain itu jalur legacy taxAmount absolut dipertahankan.
-      const taxCodes = await resolveTaxCodes(tx, tenant.tenantId, body.items.map((i) => i.taxCodeId))
+      const tenantForTax = await tx.query.tenants.findFirst({
+        where: eq(tenants.id, tenant.tenantId),
+        columns: { defaultSaleTaxId: true },
+      })
+      const defaultTaxId = tenantForTax?.defaultSaleTaxId ?? null
+      const effectiveTaxIds = body.items.map((i) => i.taxCodeId || defaultTaxId)
+      const taxCodes = await resolveTaxCodes(tx, tenant.tenantId, effectiveTaxIds)
       const lineCents = body.items.map((item) => lineAmountCents(item.quantity, item.unitPrice))
       const lineTaxCents = body.items.map((item, i) => {
-        const code = item.taxCodeId ? taxCodes.get(item.taxCodeId) : undefined
+        const code = effectiveTaxIds[i] ? taxCodes.get(effectiveTaxIds[i] as string) : undefined
         return code ? taxCents(lineCents[i], code.rate) : 0n
       })
       const subtotalCents = sumCents(lineCents)
@@ -361,7 +373,7 @@ quotationRouter.post('/', validate(createQuotationSchema, 'json'), async (c) => 
 
       await tx.insert(quotationItems).values(
         body.items.map((item, i) => {
-          const code = item.taxCodeId ? taxCodes.get(item.taxCodeId) : undefined
+          const code = effectiveTaxIds[i] ? taxCodes.get(effectiveTaxIds[i] as string) : undefined
           return {
             quotationId: quotation.id,
             catalogItemId: item.catalogItemId || null,
@@ -423,7 +435,14 @@ quotationRouter.patch('/:id', validate(updateQuotationSchema, 'json'), async (c)
 
   // Terkunci setelah accepted/terkonversi: perubahan harga tidak boleh mengubah
   // dokumen yang sudah disepakati atau invoice yang sudah terbit darinya.
-  if (existing.status === 'accepted' || existing.status === 'confirmed' || existing.status === 'locked' || existing.status === 'converted_to_invoice') {
+  // Penguncian pada status confirmed mengikuti setting tenant
+  // lockConfirmedSales (default true, perilaku lama).
+  const tenantLockSetting = await db.query.tenants.findFirst({
+    where: eq(tenants.id, tenant.tenantId),
+    columns: { lockConfirmedSales: true },
+  })
+  const lockConfirmed = tenantLockSetting?.lockConfirmedSales !== false
+  if (existing.status === 'accepted' || existing.status === 'locked' || existing.status === 'converted_to_invoice' || (existing.status === 'confirmed' && lockConfirmed)) {
     return c.json({ error: 'Quotation sudah accepted/terkonversi dan tidak dapat diubah' }, 409)
   }
 
@@ -457,16 +476,22 @@ quotationRouter.patch('/:id', validate(updateQuotationSchema, 'json'), async (c)
             throw new HttpError(400, 'Catalog item not found in this tenant')
           }
         }
-        taxCodes = await resolveTaxCodes(tx, tenant.tenantId, body.items.map((i) => i.taxCodeId))
+        const tenantForPatchTax = await tx.query.tenants.findFirst({
+          where: eq(tenants.id, tenant.tenantId),
+          columns: { defaultSaleTaxId: true },
+        })
+        const patchDefaultTaxId = tenantForPatchTax?.defaultSaleTaxId ?? null
+        const patchEffectiveTaxIds = body.items.map((i) => i.taxCodeId || patchDefaultTaxId)
+        taxCodes = await resolveTaxCodes(tx, tenant.tenantId, patchEffectiveTaxIds)
         lineCents = body.items.map((item) => lineAmountCents(item.quantity, item.unitPrice))
         lineTaxCents = body.items.map((item, i) => {
-          const code = item.taxCodeId ? taxCodes.get(item.taxCodeId) : undefined
+          const code = patchEffectiveTaxIds[i] ? taxCodes.get(patchEffectiveTaxIds[i] as string) : undefined
           return code ? taxCents(lineCents![i], code.rate) : 0n
         })
         await tx.delete(quotationItems).where(eq(quotationItems.quotationId, id))
         await tx.insert(quotationItems).values(
           body.items.map((item, i) => {
-            const code = item.taxCodeId ? taxCodes.get(item.taxCodeId) : undefined
+            const code = patchEffectiveTaxIds[i] ? taxCodes.get(patchEffectiveTaxIds[i] as string) : undefined
             return {
               quotationId: id,
               catalogItemId: item.catalogItemId || null,

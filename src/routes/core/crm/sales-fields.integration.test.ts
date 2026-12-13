@@ -36,6 +36,7 @@ describe.skipIf(!hasDb)('Quotation sales fields (salesperson + payment term)', (
   let token = ''
   let adminId = ''
   let clientId = ''
+  let taxId = ''
 
   async function req(method: string, path: string, body?: unknown) {
     const headers: Record<string, string> = { Authorization: `Bearer ${token}`, 'X-Tenant-ID': tenantId }
@@ -88,6 +89,11 @@ describe.skipIf(!hasDb)('Quotation sales fields (salesperson + payment term)', (
 
     const [client] = await db.insert(schema.clients).values({ tenantId, name: 'Client SalesFields', type: 'corporate' }).returning()
     clientId = client.id
+
+    const [tax] = await db.insert(schema.financeTaxCodes).values({
+      tenantId, code: 'PPN11', name: 'PPN 11%', type: 'ppn', rate: '11.00',
+    }).returning()
+    taxId = tax.id
   }, 90000)
 
   afterAll(async () => {
@@ -141,5 +147,75 @@ describe.skipIf(!hasDb)('Quotation sales fields (salesperson + payment term)', (
     expect(converted.status).toBe(201)
     expect(converted.json.invoice.dueDate).toBe(expectedDue)
     expect(converted.json.invoice.issueDate).toBe(ymd(now))
+  }, 30000)
+
+  it('default sales tax tenant terpakai pada quotation tanpa tax code; id asing ditolak PATCH', async () => {
+    const badPatch = await req('PATCH', '/api/tenants/current', { defaultSaleTaxId: '00000000-0000-0000-0000-000000000999' })
+    expect(badPatch.status).toBe(400)
+
+    const setDefault = await req('PATCH', '/api/tenants/current', { defaultSaleTaxId: taxId })
+    expect(setDefault.status).toBe(200)
+    expect(setDefault.json.tenant.defaultSaleTaxId).toBe(taxId)
+
+    const q = await makeQuotation()
+    expect(q.taxAmount).toBe('11000.00')
+    expect(q.grandTotal).toBe('111000.00')
+    const detail = await req('GET', `/api/quotations/${q.id}`)
+    expect(detail.json.quotation.items[0].taxCodeId).toBe(taxId)
+
+    await req('PATCH', '/api/tenants/current', { defaultSaleTaxId: null })
+  }, 30000)
+
+  it('sale warnings toggle: warning non-blocking hilang saat dinonaktifkan, block tetap menolak', async () => {
+    const { eq } = await import('drizzle-orm')
+    await db.update(schema.clients).set({ saleWarn: 'warning' }).where(eq(schema.clients.id, clientId))
+    await req('PATCH', '/api/tenants/current', { defaultSaleTaxId: null })
+
+    const warned = await req('POST', '/api/quotations', {
+      clientId, title: 'Warning Aktif', issueDate: '2026-12-13', validUntil: '2027-01-13',
+      discountAmount: '0.00', taxAmount: '0.00',
+      items: [{ itemName: 'X', quantity: '1', unitPrice: '1000.00' }],
+    })
+    expect(warned.status).toBe(201)
+    expect(warned.json.warning).toBeTruthy()
+
+    await req('PATCH', '/api/tenants/current', { saleWarningsEnabled: false })
+    const muted = await req('POST', '/api/quotations', {
+      clientId, title: 'Warning Mati', issueDate: '2026-12-13', validUntil: '2027-01-13',
+      discountAmount: '0.00', taxAmount: '0.00',
+      items: [{ itemName: 'X', quantity: '1', unitPrice: '1000.00' }],
+    })
+    expect(muted.status).toBe(201)
+    expect(muted.json.warning).toBeUndefined()
+
+    await db.update(schema.clients).set({ saleWarn: 'block' }).where(eq(schema.clients.id, clientId))
+    const blocked = await req('POST', '/api/quotations', {
+      clientId, title: 'Tetap Diblokir', issueDate: '2026-12-13', validUntil: '2027-01-13',
+      discountAmount: '0.00', taxAmount: '0.00',
+      items: [{ itemName: 'X', quantity: '1', unitPrice: '1000.00' }],
+    })
+    expect(blocked.status).toBe(400)
+
+    await db.update(schema.clients).set({ saleWarn: 'none' }).where(eq(schema.clients.id, clientId))
+    await req('PATCH', '/api/tenants/current', { saleWarningsEnabled: true })
+  }, 30000)
+
+  it('lockConfirmedSales: false membuka PATCH pada confirmed; true menguncinya lagi', async () => {
+    const q = await makeQuotation()
+    expect((await req('POST', `/api/quotations/${q.id}/status`, { status: 'pending_approval' })).status).toBe(200)
+    expect((await req('POST', `/api/quotations/${q.id}/status`, { status: 'accepted' })).status).toBe(200)
+    expect((await req('POST', `/api/quotations/${q.id}/status`, { status: 'confirmed' })).status).toBe(200)
+
+    const lockedDefault = await req('PATCH', `/api/quotations/${q.id}`, { title: 'Tidak Boleh' })
+    expect(lockedDefault.status).toBe(409)
+
+    await req('PATCH', '/api/tenants/current', { lockConfirmedSales: false })
+    const unlocked = await req('PATCH', `/api/quotations/${q.id}`, { title: 'Boleh Diubah' })
+    expect(unlocked.status).toBe(200)
+    expect(unlocked.json.quotation.title).toBe('Boleh Diubah')
+
+    await req('PATCH', '/api/tenants/current', { lockConfirmedSales: true })
+    const relocked = await req('PATCH', `/api/quotations/${q.id}`, { title: 'Tidak Boleh Lagi' })
+    expect(relocked.status).toBe(409)
   }, 30000)
 })

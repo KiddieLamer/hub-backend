@@ -16,6 +16,13 @@ export const tenants = pgTable('tenants', {
   docSecondaryColor: varchar('doc_secondary_color', { length: 7 }).default('#111827').notNull(),
   docTagline: text('doc_tagline'),
   docFooter: text('doc_footer'),
+  // Pengaturan Invoicing/Sales per tenant (padanan blok Settings Odoo).
+  defaultSaleTaxId: uuid('default_sale_tax_id'),
+  defaultPurchaseTaxId: uuid('default_purchase_tax_id'),
+  quotationValidityDays: integer('quotation_validity_days').default(30).notNull(),
+  saleWarningsEnabled: boolean('sale_warnings_enabled').default(true).notNull(),
+  lockConfirmedSales: boolean('lock_confirmed_sales').default(true).notNull(),
+  showMargins: boolean('show_margins').default(false).notNull(),
   phoneNumber: varchar('phone_number', { length: 20 }),
   email: varchar('email', { length: 255 }),
 
