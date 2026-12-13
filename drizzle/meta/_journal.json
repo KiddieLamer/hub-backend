@@ -330,6 +330,13 @@
       "when": 1797155636687,
       "tag": "0046_v1_picking_quotation_link",
       "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "7",
+      "when": 1797156104784,
+      "tag": "0047_v1_document_chatter",
+      "breakpoints": true
     }
   ]
 }

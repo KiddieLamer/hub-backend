@@ -7,6 +7,7 @@ import { toCents, fromCents, lineAmountCents, taxCents, quantizeMoney, sumCents,
 import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { recordAudit, recordAuditTx } from '../../../lib/audit'
 import { mailerConfigured, sendMail } from '../../../lib/mailer'
+import { insertDocumentMessage, recordQuotationStatusMessage } from '../../../lib/document-messages'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccessExcept, hasModulePermission } from '../../../middleware/rbac'
 import { requireApprover, checkApprover } from '../../../lib/approvals'
@@ -379,6 +380,15 @@ quotationRouter.post('/', validate(createQuotationSchema, 'json'), async (c) => 
         }),
       )
 
+      await insertDocumentMessage(tx, {
+        tenantId: tenant.tenantId,
+        recordType: 'quotation',
+        recordId: quotation.id,
+        authorId: user.id,
+        kind: 'system',
+        body: 'Quotation created',
+      })
+
       return quotation.id
     })
 
@@ -604,6 +614,14 @@ quotationRouter.post('/:id/status', validate(updateQuotationStatusSchema, 'json'
     oldValues: { status: existing.status },
     newValues: { status: updated.status, ...(rejectionReason ? { rejectionReason } : {}) },
   })
+
+  await recordQuotationStatusMessage(db, {
+    tenantId: tenant.tenantId,
+    quotationId: updated.id,
+    authorId: (c.get('user') as { id: string }).id,
+    oldStatus: existing.status,
+    newStatus: updated.status,
+  }).catch(() => null)
   return c.json({ quotation: { ...updated, invoiceStatus: invoiceStatusOf(updated) } })
 })
 
@@ -654,6 +672,14 @@ quotationRouter.post(
       recordId: updated.id,
       newValues: { approved: body.approved, status: updated.status },
     })
+
+    await recordQuotationStatusMessage(db, {
+      tenantId: tenant.tenantId,
+      quotationId: updated.id,
+      authorId: (c.get('user') as { id: string }).id,
+      oldStatus: existing.status,
+      newStatus: updated.status,
+    }).catch(() => null)
     return c.json({ quotation: { ...updated, invoiceStatus: invoiceStatusOf(updated) } })
   },
 )
@@ -714,6 +740,14 @@ quotationRouter.post('/:id/send-email', async (c) => {
       .set({ status: nextStatus, updatedAt: new Date() })
       .where(and(eq(quotations.id, id), eq(quotations.tenantId, tenant.tenantId)))
       .returning()
+    await insertDocumentMessage(tx, {
+      tenantId: tenant.tenantId,
+      recordType: 'quotation',
+      recordId: id,
+      authorId: user.id,
+      kind: 'message',
+      body: `Quotation sent by email to ${to}`,
+    })
     await recordAuditTx(tx, tenant.tenantId, user.id, {
       action: 'quotation.send_email', module: 'crm', recordId: id,
       newValues: { to, subject, messageId, status: nextStatus },
@@ -841,6 +875,16 @@ async function runConversion(tenantId: string, userId: string, id: string) {
       ))
       .returning({ id: quotations.id })
     if (claimed.length === 0) throw new HttpError(409, 'Quotation already converted to invoice')
+
+    await insertDocumentMessage(tx, {
+      tenantId,
+      recordType: 'quotation',
+      recordId: id,
+      authorId: userId,
+      kind: 'system',
+      body: `Invoice ${invoiceNumber} created`,
+      tracking: { field: 'Invoice Status', old: 'To Invoice', new: 'Invoiced' },
+    })
 
     return inv
   })
