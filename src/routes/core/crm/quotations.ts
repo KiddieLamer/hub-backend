@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { eq, and, or, ilike, count, isNull, inArray, sql, type SQL } from 'drizzle-orm'
 import { db } from '../../../db'
-import { quotations, quotationItems, invoices, invoiceItems, projects, tenants, clients, catalogItems, financeTaxCodes } from '../../../db/schema'
+import { quotations, quotationItems, invoices, invoiceItems, projects, tenants, clients, catalogItems, financeTaxCodes, tenantMembers } from '../../../db/schema'
 import { toCents, fromCents, lineAmountCents, taxCents, quantizeMoney, sumCents, derivedRatePercent } from '../../../lib/money'
 import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { recordAudit } from '../../../lib/audit'
@@ -122,6 +122,8 @@ const createQuotationSchema = z.object({
   discountAmount: z.string().regex(MONEY_RE, 'discountAmount harus uang skala-2').default('0.00'),
   taxAmount: z.string().regex(MONEY_RE, 'taxAmount harus uang skala-2').default('0.00'),
   notes: z.string().nullable().optional(),
+  salesPersonId: z.string().uuid().nullable().optional(),
+  paymentTerm: z.enum(['immediate', '15d', '30d', '60d', 'end_of_month']).default('30d'),
   items: z.array(createItemSchema).min(1),
 })
 
@@ -129,6 +131,16 @@ const updateQuotationSchema = createQuotationSchema.partial()
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0]
 type TaxCodeRow = { id: string; code: string; name: string; type: string; rate: string }
+
+/** Salesperson harus diri sendiri atau member tenant aktif (pola owner leads). */
+async function assertSalesPerson(tx: Tx, tenantId: string, salesPersonId: string | null | undefined, authUserId: string) {
+  if (!salesPersonId || salesPersonId === authUserId) return
+  const member = await tx.query.tenantMembers.findFirst({
+    where: and(eq(tenantMembers.tenantId, tenantId), eq(tenantMembers.userId, salesPersonId)),
+    columns: { userId: true },
+  })
+  if (!member) throw new HttpError(404, 'Salesperson not found in this tenant')
+}
 
 /** Resolve tax code per line: wajib milik tenant yang sama dan aktif (P1). */
 async function resolveTaxCodes(
@@ -283,6 +295,8 @@ quotationRouter.post('/', validate(createQuotationSchema, 'json'), async (c) => 
       const taxCentsValue = taxCodes.size > 0 ? sumCents(lineTaxCents) : toCents(body.taxAmount)
       const grandCents = subtotalCents - discountCents + taxCentsValue
 
+      await assertSalesPerson(tx, tenant.tenantId, body.salesPersonId, user.id)
+
       const quotationNumber = await nextDocumentNumber(tx, tenant.tenantId, 'quotation')
 
       const [quotation] = await tx
@@ -301,6 +315,8 @@ quotationRouter.post('/', validate(createQuotationSchema, 'json'), async (c) => 
           taxAmount: fromCents(taxCentsValue),
           grandTotal: fromCents(grandCents),
           notes: body.notes ?? null,
+          salesPersonId: body.salesPersonId ?? user.id,
+          paymentTerm: body.paymentTerm ?? '30d',
         })
         .returning()
 
@@ -344,6 +360,7 @@ quotationRouter.post('/', validate(createQuotationSchema, 'json'), async (c) => 
 
 quotationRouter.patch('/:id', validate(updateQuotationSchema, 'json'), async (c) => {
   const tenant = c.get('tenant')
+  const user = c.get('user')
   const { id } = c.req.param()
   const body = getValidated<typeof updateQuotationSchema>(c, 'json')!
 
@@ -441,6 +458,11 @@ quotationRouter.patch('/:id', validate(updateQuotationSchema, 'json'), async (c)
       if (body.issueDate !== undefined) updateData.issueDate = body.issueDate
       if (body.validUntil !== undefined) updateData.validUntil = body.validUntil
       if (body.notes !== undefined) updateData.notes = body.notes
+      if (body.salesPersonId !== undefined) {
+        await assertSalesPerson(tx, tenant.tenantId, body.salesPersonId, user.id)
+        updateData.salesPersonId = body.salesPersonId
+      }
+      if (body.paymentTerm !== undefined) updateData.paymentTerm = body.paymentTerm
 
       const [updated] = await tx
         .update(quotations)
@@ -604,7 +626,7 @@ async function runConversion(tenantId: string, userId: string, id: string) {
 
   return db.transaction(async (tx) => {
     const lockedRows = await tx.execute(sql`
-      select id, client_id, status, subtotal, discount_amount, tax_amount, grand_total, notes, converted_invoice_id
+      select id, client_id, status, subtotal, discount_amount, tax_amount, grand_total, notes, converted_invoice_id, payment_term
       from quotations
       where id = ${id} and tenant_id = ${tenantId}
       for update
@@ -612,7 +634,7 @@ async function runConversion(tenantId: string, userId: string, id: string) {
     const q = (lockedRows as unknown as Array<Record<string, unknown>>)[0] as {
       id: string; client_id: string; status: string; subtotal: string;
       discount_amount: string; tax_amount: string; grand_total: string;
-      notes: string | null; converted_invoice_id: string | null
+      notes: string | null; converted_invoice_id: string | null; payment_term: string | null
     } | undefined
     if (!q) throw new HttpError(404, 'Quotation not found')
     if (q.converted_invoice_id) throw new HttpError(409, 'Quotation already converted to invoice')
@@ -657,6 +679,16 @@ async function runConversion(tenantId: string, userId: string, id: string) {
     const grandCents = subtotalCents - discountCents + taxCentsValue
 
     const now = new Date()
+    const dueDate = (() => {
+      switch (q.payment_term) {
+        case 'immediate': return ymd(now)
+        case '15d': return ymd(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 15))
+        case '60d': return ymd(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 60))
+        case 'end_of_month': return ymd(new Date(now.getFullYear(), now.getMonth() + 1, 0))
+        case '30d':
+        default: return ymd(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 30))
+      }
+    })()
     const invoiceNumber = await nextDocumentNumber(tx, tenantId, 'invoice', now)
 
     const [inv] = await tx
@@ -667,7 +699,7 @@ async function runConversion(tenantId: string, userId: string, id: string) {
         clientId: q.client_id,
         createdBy: userId,
         issueDate: ymd(now),
-        dueDate: ymd(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 30)),
+        dueDate,
         status: 'draft',
         subtotal: fromCents(subtotalCents),
         taxRate: derivedRatePercent(taxCentsValue, subtotalCents),

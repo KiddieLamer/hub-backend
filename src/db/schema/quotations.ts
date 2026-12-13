@@ -20,6 +20,8 @@ export const quotations = pgTable('quotations', {
   status: varchar('status', { length: 30 }).default('draft').notNull(),
   rejectionReason: text('rejection_reason'),
   convertedInvoiceId: uuid('converted_invoice_id').references(() => invoices.id, { onDelete: 'set null' }),
+  salesPersonId: uuid('sales_person_id').references(() => users.id, { onDelete: 'set null' }),
+  paymentTerm: varchar('payment_term', { length: 20 }).default('30d').notNull(),
   notes: text('notes'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
