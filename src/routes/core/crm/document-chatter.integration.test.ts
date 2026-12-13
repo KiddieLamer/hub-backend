@@ -164,6 +164,18 @@ describe.skipIf(!hasDb)('Document chatter (quotation)', () => {
     expect((msgs.json.messages ?? []).some((m: any) => m.body.includes('Activity completed: Telepon customer'))).toBe(true)
   }, 30000)
 
+  it('daftar aktivitas lintas dokumen memuat nomor quotation dan menyaring yang selesai', async () => {
+    const all = await req('GET', '/api/crm/document-messages/activities?recordType=quotation&onlyOpen=false')
+    expect(all.status).toBe(200)
+    const mine = (all.json.activities ?? []).find((a: any) => a.summary === 'Telepon customer')
+    expect(mine).toBeTruthy()
+    expect(mine.quotationNumber).toBeTruthy()
+    expect(mine.doneAt).toBeTruthy()
+
+    const openOnly = await req('GET', '/api/crm/document-messages/activities?recordType=quotation')
+    expect((openOnly.json.activities ?? []).some((a: any) => a.summary === 'Telepon customer')).toBe(false)
+  }, 30000)
+
   it('isolasi tenant: record tenant lain 404 dan tipe tak didukung 400', async () => {
     expect((await req('GET', `${base()}/messages`, undefined, otherTenantId)).status).toBe(404)
     expect((await req('GET', `/api/crm/document-messages/invoice/${quotationId}/messages`)).status).toBe(400)

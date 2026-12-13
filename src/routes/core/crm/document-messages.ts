@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { eq, and, asc, inArray } from 'drizzle-orm'
+import { eq, and, asc, inArray, sql } from 'drizzle-orm'
 import { db } from '../../../db'
 import { quotations, users, tenantMembers, documentMessages, documentFollowers, documentActivities } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
@@ -68,6 +68,54 @@ function serializeMessage(msg: any, names: Map<string, string>) {
     authorName: names.get(msg.authorId) ?? msg.authorId,
   }
 }
+
+// Daftar aktivitas lintas dokumen (view Activity ala Odoo): join ke
+// judul/nomor quotation agar tabel bisa membuka dokumen sumber.
+documentMessagesRouter.get('/activities', async (c) => {
+  const tenant = c.get('tenant')
+  const recordType = c.req.query('recordType') ?? 'quotation'
+  const onlyOpen = c.req.query('onlyOpen') !== 'false'
+  if (!(SUPPORTED_RECORD_TYPES as readonly string[]).includes(recordType)) {
+    return c.json({ error: `Tipe dokumen tidak didukung: ${recordType}` }, 400)
+  }
+
+  const out = await db.transaction(async (tx) => {
+    const rows = await tx.select({
+      id: documentActivities.id,
+      recordId: documentActivities.recordId,
+      authorId: documentActivities.authorId,
+      assigneeId: documentActivities.assigneeId,
+      summary: documentActivities.summary,
+      dueDate: documentActivities.dueDate,
+      doneAt: documentActivities.doneAt,
+      createdAt: documentActivities.createdAt,
+      quotationNumber: quotations.quotationNumber,
+      quotationTitle: quotations.title,
+    })
+      .from(documentActivities)
+      .leftJoin(quotations, and(
+        eq(quotations.id, documentActivities.recordId),
+        eq(quotations.tenantId, tenant.tenantId),
+      ))
+      .where(and(
+        eq(documentActivities.tenantId, tenant.tenantId),
+        eq(documentActivities.recordType, recordType),
+        onlyOpen ? sql`${documentActivities.doneAt} is null` : sql`true`,
+      ))
+      .orderBy(asc(documentActivities.dueDate))
+
+    const names = await userNames(tx, [
+      ...rows.map((r) => r.authorId),
+      ...rows.map((r) => r.assigneeId ?? '').filter(Boolean),
+    ])
+    return rows.map((r) => ({
+      ...r,
+      authorName: names.get(r.authorId) ?? r.authorId,
+      assigneeName: r.assigneeId ? (names.get(r.assigneeId) ?? r.assigneeId) : null,
+    }))
+  })
+  return c.json({ activities: out, total: out.length })
+})
 
 documentMessagesRouter.get('/:recordType/:recordId/messages', async (c) => {
   const tenant = c.get('tenant')
