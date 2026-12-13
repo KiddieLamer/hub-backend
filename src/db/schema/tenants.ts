@@ -8,6 +8,14 @@ export const tenants = pgTable('tenants', {
   website: varchar('website', { length: 255 }),
   customDomain: varchar('custom_domain', { length: 255 }).unique(),
   logoUrl: text('logo_url'),
+  // Document Layout per tenant (padanan Odoo General Settings >
+  // Companies > Document Layout): varian tampilan dokumen cetak
+  // (quotation/invoice preview) + warna/identitas dokumen.
+  docLayout: varchar('doc_layout', { length: 20 }).default('light').notNull(),
+  docPrimaryColor: varchar('doc_primary_color', { length: 7 }).default('#714B67').notNull(),
+  docSecondaryColor: varchar('doc_secondary_color', { length: 7 }).default('#111827').notNull(),
+  docTagline: text('doc_tagline'),
+  docFooter: text('doc_footer'),
   phoneNumber: varchar('phone_number', { length: 20 }),
   email: varchar('email', { length: 255 }),
 
