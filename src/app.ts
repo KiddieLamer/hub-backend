@@ -97,6 +97,7 @@ import assetsRouter from './routes/complimentary/assets'
 import purchaseRequestsRouter from './routes/complimentary/procurement/purchase-requests'
 import vendorsRouter from './routes/complimentary/procurement/vendors'
 import purchaseOrdersRouter from './routes/complimentary/procurement/purchase-orders'
+import rfqsRouter from './routes/core/procurement/rfqs'
 import goodsReceiptsRouter from './routes/complimentary/procurement/goods-receipts'
 
 const app = new Hono()
@@ -202,6 +203,7 @@ app.route('/api/assets', assetsRouter)
 app.route('/api/procurement/purchase-requests', purchaseRequestsRouter)
 app.route('/api/procurement/vendors', vendorsRouter)
 app.route('/api/procurement/purchase-orders', purchaseOrdersRouter)
+app.route('/api/procurement/rfqs', rfqsRouter)
 app.route('/api/procurement/goods-receipts', goodsReceiptsRouter)
 
 // Gambar yang diunggah ke katalog (tanpa API key / object storage).

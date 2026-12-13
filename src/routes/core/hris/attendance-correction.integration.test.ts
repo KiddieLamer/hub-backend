@@ -87,8 +87,9 @@ describe.skipIf(!hasDb)('attendance correction T-HR-3', () => {
     })
     expect(bad.status).toBe(400)
 
+    // Relatif terhadap waktu jalan: check-out harus setelah check-in "sekarang".
     const corrected = await req('PATCH', `/api/hris/attendances/${attId}`, {
-      checkOutTime: '2026-12-12T10:00:00.000Z',
+      checkOutTime: new Date(Date.now() + 3600_000).toISOString(),
     })
     expect(corrected.status).toBe(200)
     expect(corrected.json.attendance.manualEditedBy).toBe(userId)

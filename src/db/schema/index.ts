@@ -33,6 +33,7 @@ export { stockPickings, stockPickingMoves, type StockPicking, type NewStockPicki
 export { bankStatements, bankStatementLines, type BankStatement, type NewBankStatement, type BankStatementLine, type NewBankStatementLine } from './bank-statements'
 export { leadStages, leads, type LeadStage, type NewLeadStage, type Lead, type NewLead } from './crm-leads'
 export { documentMessages, documentFollowers, documentActivities, type DocumentMessage, type NewDocumentMessage, type DocumentFollower, type NewDocumentFollower, type DocumentActivity, type NewDocumentActivity, type MessageTracking } from './document-messages'
+export { purchaseRfqs, rfqLines, type PurchaseRfq, type NewPurchaseRfq, type RfqLine, type NewRfqLine } from './rfqs'
 export { goodsReceiptLines, type GoodsReceiptLine, type NewGoodsReceiptLine } from './goods-receipt-lines'
 export { purchaseRequestItems, type PurchaseRequestItem, type NewPurchaseRequestItem } from './purchase-request-items'
 export { vendors, type Vendor, type NewVendor } from './vendors'

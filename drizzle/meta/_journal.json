@@ -351,6 +351,13 @@
       "when": 1797184286809,
       "tag": "0049_v1_tenant_invoicing_settings",
       "breakpoints": true
+    },
+    {
+      "idx": 50,
+      "version": "7",
+      "when": 1797189078460,
+      "tag": "0050_v1_purchase_rfq",
+      "breakpoints": true
     }
   ]
 }
