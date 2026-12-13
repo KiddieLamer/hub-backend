@@ -11,6 +11,11 @@ export const vendors = pgTable('vendors', {
   taxId: varchar('tax_id', { length: 50 }),
   address: text('address'),
   bankDetails: text('bank_details'),
+  website: text('website'),
+  mapUrl: text('map_url'),
+  logoUrl: text('logo_url'),
+  /** PIC jamak vendor: [{ name, role?, email?, phone? }] — entri pertama adalah PIC utama (dicerminkan ke picName). */
+  pics: jsonb('pics').$type<Array<{ name: string; role?: string; email?: string; phone?: string }>>().default([]),
   /** Daftar komoditas yang dijual + harga: [{ commodity, price }] */
   commodities: jsonb('commodities').$type<Array<{ commodity: string; price: number }>>().default([]),
   rating: decimal('rating', { precision: 3, scale: 2 }),
