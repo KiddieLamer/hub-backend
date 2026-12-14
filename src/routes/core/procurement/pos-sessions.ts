@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { eq, and, desc, sql } from 'drizzle-orm'
 import { db } from '../../../db'
-import { posSessions, posConfigs, posSales, posCashMovements, posTables, posStores, financeTaxCodes, tenants } from '../../../db/schema'
+import { posSessions, posConfigs, posSales, posCashMovements, posTables, posStores, posPricelists, posPricelistItems, financeTaxCodes, tenants, catalogItems } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
@@ -235,9 +235,130 @@ posSessionsRouter.delete('/stores/:id', async (c) => {
   return c.json({ message: 'Store deactivated' })
 })
 
+// ── Pricelist kasir (harga khusus per pelanggan/segmen) ──
+const posPricelistSchema = z.object({
+  name: z.string().min(1).max(255),
+  isDefault: z.boolean().optional(),
+})
+
+async function clearDefaultPricelist(tx: Tx, tenantId: string, exceptId?: string) {
+  await tx.update(posPricelists).set({ isDefault: false, updatedAt: new Date() })
+    .where(and(eq(posPricelists.tenantId, tenantId), eq(posPricelists.isDefault, true), exceptId ? sql`${posPricelists.id} <> ${exceptId}` : sql`true`))
+}
+
+posSessionsRouter.get('/pricelists', async (c) => {
+  const tenant = c.get('tenant')
+  const rows = await db.select().from(posPricelists)
+    .where(and(eq(posPricelists.tenantId, tenant.tenantId), eq(posPricelists.isActive, true)))
+    .orderBy(posPricelists.name)
+  return c.json({ pricelists: rows, total: rows.length })
+})
+
+posSessionsRouter.post('/pricelists', validate(posPricelistSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof posPricelistSchema>(c, 'json')!
+  const saved = await db.transaction(async (tx) => {
+    if (body.isDefault) await clearDefaultPricelist(tx, tenant.tenantId)
+    const [row] = await tx.insert(posPricelists).values({
+      tenantId: tenant.tenantId, name: body.name.trim(), isDefault: Boolean(body.isDefault),
+    }).returning()
+    await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+      action: 'pos_pricelist.create', module: 'procurement', recordId: row.id,
+      newValues: { name: row.name, isDefault: row.isDefault },
+    }, auditMeta(c))
+    return row
+  })
+  return c.json({ pricelist: saved }, 201)
+})
+
+posSessionsRouter.patch('/pricelists/:id', async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
+  const body = (await c.req.json().catch(() => ({}))) as { name?: string; isDefault?: boolean; isActive?: boolean }
+  const updated = await db.transaction(async (tx) => {
+    const [existing] = await tx.select().from(posPricelists)
+      .where(and(eq(posPricelists.id, id), eq(posPricelists.tenantId, tenant.tenantId))).limit(1)
+    if (!existing) throw new SessionError(404, 'Pricelist not found')
+    if (body.isDefault) await clearDefaultPricelist(tx, tenant.tenantId, id)
+    const [row] = await tx.update(posPricelists).set({
+      ...(body.name !== undefined ? { name: String(body.name).slice(0, 255) } : {}),
+      ...(body.isDefault !== undefined ? { isDefault: Boolean(body.isDefault) } : {}),
+      ...(body.isActive !== undefined ? { isActive: Boolean(body.isActive) } : {}),
+      updatedAt: new Date(),
+    }).where(eq(posPricelists.id, id)).returning()
+    return row
+  }).catch((e) => { if (e instanceof SessionError) return e; throw e })
+  if (updated instanceof SessionError) return c.json({ error: (updated as Error).message }, (updated as SessionError).status)
+  return c.json({ pricelist: updated })
+})
+
+posSessionsRouter.delete('/pricelists/:id', async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
+  const [existing] = await db.select().from(posPricelists)
+    .where(and(eq(posPricelists.id, id), eq(posPricelists.tenantId, tenant.tenantId))).limit(1)
+  if (!existing) return c.json({ error: 'Pricelist not found' }, 404)
+  await db.update(posPricelists).set({ isActive: false, isDefault: false, updatedAt: new Date() }).where(eq(posPricelists.id, id))
+  return c.json({ message: 'Pricelist deactivated' })
+})
+
+posSessionsRouter.get('/pricelists/:id/items', async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
+  const [pl] = await db.select().from(posPricelists)
+    .where(and(eq(posPricelists.id, id), eq(posPricelists.tenantId, tenant.tenantId))).limit(1)
+  if (!pl) return c.json({ error: 'Pricelist not found' }, 404)
+  const rows = await db.select({
+    id: posPricelistItems.id, catalogItemId: posPricelistItems.catalogItemId, price: posPricelistItems.price,
+    itemName: catalogItems.name, itemCode: catalogItems.itemCode,
+  }).from(posPricelistItems)
+    .innerJoin(catalogItems, eq(catalogItems.id, posPricelistItems.catalogItemId))
+    .where(and(eq(posPricelistItems.pricelistId, id), eq(posPricelistItems.tenantId, tenant.tenantId)))
+  return c.json({ pricelist: pl, items: rows, total: rows.length })
+})
+
+const pricelistItemsSchema = z.object({
+  items: z.array(z.object({
+    catalogItemId: z.string().uuid(),
+    price: z.string().regex(/^\d+(\.\d{1,2})?$/),
+  })).max(1000),
+})
+
+posSessionsRouter.put('/pricelists/:id/items', validate(pricelistItemsSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
+  const body = getValidated<typeof pricelistItemsSchema>(c, 'json')!
+  try {
+    const saved = await db.transaction(async (tx) => {
+      const [pl] = await tx.select().from(posPricelists)
+        .where(and(eq(posPricelists.id, id), eq(posPricelists.tenantId, tenant.tenantId))).limit(1)
+      if (!pl) throw new SessionError(404, 'Pricelist not found')
+      const itemIds = [...new Set(body.items.map((i) => i.catalogItemId))]
+      if (itemIds.length > 0) {
+        const owned = await tx.select({ id: catalogItems.id }).from(catalogItems)
+          .where(and(sql`${catalogItems.id} in ${itemIds}`, eq(catalogItems.tenantId, tenant.tenantId)))
+        if (owned.length !== itemIds.length) throw new SessionError(404, 'Catalog item not found in this tenant')
+      }
+      await tx.delete(posPricelistItems).where(eq(posPricelistItems.pricelistId, id))
+      if (body.items.length > 0) {
+        await tx.insert(posPricelistItems).values(body.items.map((i) => ({
+          tenantId: tenant.tenantId, pricelistId: id, catalogItemId: i.catalogItemId, price: i.price,
+        })))
+      }
+      return pl
+    })
+    return c.json({ pricelist: saved })
+  } catch (e) {
+    if (e instanceof SessionError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
+})
+
 // ── Pengaturan POS per-tenant (PPN opsional, jenis usaha, floor plan) ──
 const posConfigSchema = z.object({
   storeId: z.string().uuid().nullable().optional(),
+  globalDiscountEnabled: z.boolean().optional(),
   taxEnabled: z.boolean().optional(),
   taxRate: z.string().regex(/^\d{1,3}(\.\d{1,2})?$/).nullable().optional(),
   businessType: z.enum(['retail', 'restaurant']).optional(),
@@ -268,6 +389,7 @@ posSessionsRouter.patch('/config', validate(posConfigSchema, 'json'), async (c) 
       const [out] = await tx.update(posConfigs).set({
         ...(body.storeId !== undefined ? { storeId: body.storeId } : {}),
         ...(body.taxEnabled !== undefined ? { taxEnabled: body.taxEnabled } : {}),
+        ...(body.globalDiscountEnabled !== undefined ? { globalDiscountEnabled: body.globalDiscountEnabled } : {}),
         ...(body.taxRate !== undefined ? { taxRate: body.taxRate } : {}),
         ...(body.businessType !== undefined ? { businessType: body.businessType } : {}),
         // Floor plan hanya untuk resto; retail selalu mematikannya.

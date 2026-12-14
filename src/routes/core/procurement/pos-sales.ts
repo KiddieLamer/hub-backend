@@ -8,7 +8,7 @@ import { tenantMiddleware, type TenantVariables } from '../../../middleware/tena
 import { validate, getValidated } from '../../../middleware/validate'
 import { platformScopeGuard } from '../../../lib/platform-scope'
 import { applyStockMovement, consumeReservation, StockError } from '../../../lib/stock'
-import { stockReservations, posSales, posSaleLines, posSalePayments, posSessions, clients, catalogItems, invoices, invoiceItems, posConfigs, posTables, posStores, financeTaxCodes, tenants, users, stockLots } from '../../../db/schema'
+import { stockReservations, posSales, posSaleLines, posSalePayments, posSessions, clients, catalogItems, invoices, invoiceItems, posConfigs, posTables, posStores, posPricelists, posPricelistItems, financeTaxCodes, tenants, users, stockLots } from '../../../db/schema'
 import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { postJournalEntry, ensureDefaultAccounts, JournalPostingError } from '../../../lib/journal'
 import { fromCents, toCents, lineAmountCents, divRoundHalfUp } from '../../../lib/money'
@@ -43,6 +43,8 @@ const checkoutSchema = z.object({
   })).min(1),
   note: z.string().max(500).optional(),
   tableId: z.string().uuid().nullable().optional(),
+  pricelistId: z.string().uuid().nullable().optional(),
+  orderDiscountPct: z.number().int().min(0).max(100).optional(),
   paymentMethod: z.enum(paymentMethods).default('cash'),
   payments: z.array(z.object({
     method: z.enum(paymentMethods),
@@ -208,6 +210,26 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
         if (!table) throw new StockError(404, 'Meja tidak ditemukan di tenant ini')
       }
 
+      const orderDiscountPct = body.orderDiscountPct ?? 0
+      if (orderDiscountPct > 0 && !posCfg.globalDiscountEnabled) {
+        throw new StockError(400, 'Diskon global tidak aktif di pengaturan POS')
+      }
+      let resolvedPricelistId: string | null = body.pricelistId ?? null
+      if (!resolvedPricelistId && body.clientId) {
+        const [clientRow] = await tx.select({ defaultPricelistId: clients.defaultPricelistId }).from(clients)
+          .where(and(eq(clients.id, body.clientId), eq(clients.tenantId, tenant.tenantId), isNull(clients.deletedAt))).limit(1)
+        resolvedPricelistId = clientRow?.defaultPricelistId ?? null
+      }
+      const pricelistPrices = new Map<string, string>()
+      if (resolvedPricelistId) {
+        const [pl] = await tx.select().from(posPricelists)
+          .where(and(eq(posPricelists.id, resolvedPricelistId), eq(posPricelists.tenantId, tenant.tenantId), eq(posPricelists.isActive, true))).limit(1)
+        if (!pl) throw new StockError(404, 'Pricelist tidak ditemukan di tenant ini')
+        const plItems = await tx.select().from(posPricelistItems)
+          .where(and(eq(posPricelistItems.pricelistId, resolvedPricelistId), eq(posPricelistItems.tenantId, tenant.tenantId)))
+        for (const pi of plItems) pricelistPrices.set(pi.catalogItemId, String(pi.price))
+      }
+
       const saleNumber = await nextDocumentNumber(tx, tenant.tenantId, 'pos_sale', new Date())
       const headerMethod: string = body.payments && body.payments.length > 1
         ? 'split'
@@ -241,14 +263,16 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
           | undefined
         if (!item) throw new StockError(404, 'Catalog item not found')
 
-        // Ubah harga kasir (ala Odoo Price): override hanya boleh <= harga
-        // master; snapshot harga efektif disimpan di unitPrice baris.
-        let effectiveUnitPrice = String(item.price)
+        // Harga dasar: pricelist terpilih (atau default pelanggan) bila
+        // ada harga khusus item, selain itu harga master. Override
+        // kasir hanya boleh <= harga dasar tersebut.
+        const basePrice = pricelistPrices.get(entry.catalogItemId) ?? String(item.price)
+        let effectiveUnitPrice = basePrice
         if (entry.unitPriceOverride !== null) {
           const overrideCents = toCents(entry.unitPriceOverride)
           if (overrideCents <= 0n) throw new StockError(400, 'Harga override harus lebih besar dari 0')
-          if (overrideCents > toCents(String(item.price))) {
-            throw new StockError(400, `Harga override (${fromCents(overrideCents)}) tidak boleh melebihi harga katalog (${item.price})`)
+          if (overrideCents > toCents(basePrice)) {
+            throw new StockError(400, `Harga override (${fromCents(overrideCents)}) tidak boleh melebihi harga dasar (${basePrice})`)
           }
           effectiveUnitPrice = fromCents(overrideCents)
         }
@@ -344,20 +368,30 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
         })
       }
 
+      // Diskon global se-order (bila aktif): dipotong dari neto
+      // sesudah diskon baris, sebelum pajak.
+      const orderDiscountCents = orderDiscountPct > 0
+        ? divRoundHalfUp(revenueCents * BigInt(orderDiscountPct), 100n)
+        : 0n
+      const taxableCents = revenueCents - orderDiscountCents
+
       // PPN POS (opsional per tenant): pajak dihitung dari neto sesudah
-      // diskon baris; hanya bila config.taxEnabled. Tarif efektif:
+      // semua diskon; hanya bila config.taxEnabled. Tarif efektif:
       // override config → tax code default penjualan tenant → 11%.
       const effectiveTaxRate = posCfg.taxEnabled ? await resolveEffectiveTaxRate(tx, tenant.tenantId, posCfg) : null
       const taxCents = effectiveTaxRate !== null
-        ? (revenueCents * toCents(effectiveTaxRate) + 5000n) / 10000n
+        ? divRoundHalfUp(taxableCents * toCents(effectiveTaxRate), 10000n)
         : 0n
-      const grandCents = revenueCents + taxCents
+      const grandCents = taxableCents + taxCents
 
       await tx.update(posSales)
         .set({
           total: fromCents(grandCents),
           taxAmount: fromCents(taxCents),
           taxRate: effectiveTaxRate,
+          orderDiscountPct,
+          orderDiscountAmount: fromCents(orderDiscountCents),
+          pricelistId: resolvedPricelistId,
         })
         .where(eq(posSales.id, sale.id))
 
@@ -399,7 +433,7 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
             ...paymentRows.filter((pay) => pay.amountCents > 0n).map((pay) => pay.method === 'cash'
               ? { accountType: 'cash' as const, debitCents: pay.amountCents, description: `POS ${saleNumber} · tunai` }
               : { accountId: bankAccountId as string, debitCents: pay.amountCents, description: `POS ${saleNumber} · ${pay.method}` }),
-            ...(revenueCents > 0n ? [{ accountType: 'revenue' as const, creditCents: revenueCents, description: `POS ${saleNumber}` }] : []),
+            ...(taxableCents > 0n ? [{ accountType: 'revenue' as const, creditCents: taxableCents, description: `POS ${saleNumber}` }] : []),
             ...(taxCents > 0n ? [{ accountType: 'tax_payable' as const, creditCents: taxCents, description: `PPN POS ${saleNumber}` }] : []),
             ...(cogsCents > 0n
               ? [
@@ -415,6 +449,7 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
         posSale: {
           id: sale.id, saleNumber, total: fromCents(grandCents), subtotal: fromCents(revenueCents),
           taxAmount: fromCents(taxCents), taxRate: effectiveTaxRate, tableId: body.tableId ?? null,
+          orderDiscountPct, orderDiscountAmount: fromCents(orderDiscountCents), pricelistId: resolvedPricelistId,
           storeId: posCfg.storeId ?? sessionStoreId,
           paymentMethod: headerMethod, note: body.note ?? '',
           payments: paymentRows.map((pay) => ({ method: pay.method, amount: fromCents(pay.amountCents) })),
@@ -562,7 +597,14 @@ const fullRefundSchema = z.object({ reason: z.string().max(500).optional() })
 
 type RefundSaleRow = {
   id: string; sale_number: string; status: string; total: string; payment_method: string
-  tax_amount: string; refunded_amount: string; refunded_tax_amount: string
+  tax_amount: string; refunded_amount: string; refunded_tax_amount: string; order_discount_amount: string
+}
+
+/** Neto efektif satu baris sesudah alokasi diskon global prorata. */
+function effectiveLineNetCents(line: typeof posSaleLines.$inferSelect, orderDiscountCents: bigint, revenueBeforeOrderDiscCents: bigint): bigint {
+  const raw = lineAmountCents(line.quantity, String(line.unitPrice)) - toCents(String(line.discountAmount ?? '0.00'))
+  if (orderDiscountCents <= 0n || revenueBeforeOrderDiscCents <= 0n) return raw
+  return raw - divRoundHalfUp(orderDiscountCents * raw, revenueBeforeOrderDiscCents)
 }
 type RefundAlloc = { method: string; amountCents: bigint }
 
@@ -586,6 +628,8 @@ async function executeRefund(
   const saleTotalCents = toCents(sale.total)
   const saleTaxCents = toCents(sale.tax_amount ?? '0.00')
   const saleNetCents = saleTotalCents - saleTaxCents
+  const orderDiscountCents = toCents(sale.order_discount_amount ?? '0.00')
+  const revenueBeforeOrderDiscCents = saleNetCents + orderDiscountCents
 
   const allLines = await tx.select().from(posSaleLines)
     .where(and(eq(posSaleLines.posSaleId, sale.id), eq(posSaleLines.tenantId, tenantId)))
@@ -595,7 +639,7 @@ async function executeRefund(
   let cogsReversedCents = 0n
   for (const entry of refundLines) {
     const { line, quantity } = entry
-    const lineNetFull = lineAmountCents(line.quantity, String(line.unitPrice)) - toCents(String(line.discountAmount ?? '0.00'))
+    const lineNetFull = effectiveLineNetCents(line, orderDiscountCents, revenueBeforeOrderDiscCents)
     const cumulativeNet = divRoundHalfUp(lineNetFull * BigInt(line.refundedQuantity + quantity), BigInt(line.quantity))
     incrementalNet += cumulativeNet - entry.alreadyRefundedNetCents
 
@@ -694,7 +738,7 @@ async function executeRefund(
     const newQty = line.refundedQuantity + (entry?.quantity ?? 0)
     if (newQty < line.quantity) allRefunded = false
     if (entry) {
-      const lineNetFull = lineAmountCents(line.quantity, String(line.unitPrice)) - toCents(String(line.discountAmount ?? '0.00'))
+      const lineNetFull = effectiveLineNetCents(line, orderDiscountCents, revenueBeforeOrderDiscCents)
       const cumulativeNet = divRoundHalfUp(lineNetFull * BigInt(newQty), BigInt(line.quantity))
       const prevReturned = (line.returnedSerialNumbers as string[] | null) ?? []
       const newlyReturned = entry.serialNumbers ?? []
@@ -723,7 +767,7 @@ async function executeRefund(
 
 async function loadRefundSale(tx: Tx, tenantId: string, id: string): Promise<RefundSaleRow> {
   const rows = await tx.execute(sql`
-    select id, sale_number, status, total, payment_method, tax_amount, refunded_amount, refunded_tax_amount from pos_sales
+    select id, sale_number, status, total, payment_method, tax_amount, refunded_amount, refunded_tax_amount, order_discount_amount from pos_sales
     where id = ${id} and tenant_id = ${tenantId}
     for update
   `)
@@ -838,8 +882,10 @@ posSalesRouter.post('/:id/refund-lines', validate(refundLinesSchema, 'json'), as
       const saleTaxCents = toCents(sale.tax_amount ?? '0.00')
       const saleNetCents = saleTotalCents - saleTaxCents
       let incrementalNet = 0n
+      const orderDiscForProrata = toCents(sale.order_discount_amount ?? '0.00')
+      const revenueBeforeDiscForProrata = (saleTotalCents - saleTaxCents) + orderDiscForProrata
       for (const e of refundLines) {
-        const lineNetFull = lineAmountCents(e.line.quantity, String(e.line.unitPrice)) - toCents(String(e.line.discountAmount ?? '0.00'))
+        const lineNetFull = effectiveLineNetCents(e.line, orderDiscForProrata, revenueBeforeDiscForProrata)
         const cumulative = divRoundHalfUp(lineNetFull * BigInt(e.line.refundedQuantity + e.quantity), BigInt(e.line.quantity))
         incrementalNet += cumulative - e.alreadyRefundedNetCents
       }
@@ -882,12 +928,12 @@ posSalesRouter.post('/:id/invoice', async (c) => {
   try {
     const result = await db.transaction(async (tx) => {
       const rows = await tx.execute(sql`
-        select id, sale_number, status, total, client_id, invoice_id, tax_amount, tax_rate from pos_sales
+        select id, sale_number, status, total, client_id, invoice_id, tax_amount, tax_rate, order_discount_amount from pos_sales
         where id = ${id} and tenant_id = ${tenant.tenantId}
         for update
       `)
       const sale = (rows as unknown as Array<Record<string, unknown>>)[0] as
-        | { id: string; sale_number: string; status: string; total: string; client_id: string | null; invoice_id: string | null; tax_amount: string; tax_rate: string | null }
+        | { id: string; sale_number: string; status: string; total: string; client_id: string | null; invoice_id: string | null; tax_amount: string; tax_rate: string | null ; order_discount_amount: string }
         | undefined
       if (!sale) throw new StockError(404, 'POS sale not found')
       if (sale.status !== 'posted') throw new StockError(409, `Penjualan berstatus ${sale.status} tidak dapat dijadikan invoice`)
@@ -913,10 +959,10 @@ posSalesRouter.post('/:id/invoice', async (c) => {
         issueDate: today,
         dueDate,
         status: 'draft',
-        subtotal: fromCents(totalCents - toCents(sale.tax_amount ?? '0.00')),
+        subtotal: fromCents(totalCents - toCents(sale.tax_amount ?? '0.00') + toCents(sale.order_discount_amount ?? '0.00')),
         taxRate: sale.tax_rate ?? '0.00',
         taxAmount: String(sale.tax_amount ?? '0.00'),
-        discountAmount: '0.00',
+        discountAmount: String(sale.order_discount_amount ?? '0.00'),
         grandTotal: fromCents(totalCents),
         notes: `Dari POS ${sale.sale_number}`,
       }).returning()

@@ -481,6 +481,61 @@ describe.skipIf(!hasDb)('POS payments + discount + refund integration', () => {
     expect(lotDetail.json.lines[0].lotAllocations[0]).toMatchObject({ lotCode: 'BATCH-POS', quantity: 3 })
   }, 120000)
 
+  it('diskon global + pricelist: gate config, potongan se-order, harga pricelist, dan default pricelist pelanggan', async () => {
+    const gated = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      payments: [{ method: 'cash', amount: '22500.00' }],
+      orderDiscountPct: 10,
+    })
+    expect(gated.status).toBe(400)
+
+    const enabled = await req('PATCH', '/api/pos-sessions/config', { globalDiscountEnabled: true })
+    expect(enabled.status).toBe(200)
+    expect(enabled.json.config.globalDiscountEnabled).toBe(true)
+
+    const sale = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 2 }],
+      payments: [{ method: 'cash', amount: '45000.00' }],
+      orderDiscountPct: 10,
+    })
+    expect(sale.status).toBe(201)
+    expect(sale.json.posSale.subtotal).toBe('50000.00')
+    expect(sale.json.posSale.orderDiscountAmount).toBe('5000.00')
+    expect(sale.json.posSale.total).toBe('45000.00')
+
+    const pl = await req('POST', '/api/pos-sessions/pricelists', { name: 'Harga Khusus Uji' })
+    expect(pl.status).toBe(201)
+    const pricelistId = pl.json.pricelist.id
+    const put = await req('PUT', `/api/pos-sessions/pricelists/${pricelistId}/items`, {
+      items: [{ catalogItemId: itemId, price: '20000.00' }],
+    })
+    expect(put.status).toBe(200)
+    const plItems = await req('GET', `/api/pos-sessions/pricelists/${pricelistId}/items`)
+    expect(plItems.json.items[0]).toMatchObject({ catalogItemId: itemId, price: '20000.00' })
+
+    const plSale = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      payments: [{ method: 'cash', amount: '20000.00' }],
+      pricelistId,
+    })
+    expect(plSale.status).toBe(201)
+    const plDetail = await req('GET', `/api/pos-sales/${plSale.json.posSale.id}`)
+    expect(plDetail.json.lines[0].unitPrice).toBe('20000.00')
+    expect(plDetail.json.posSale.pricelistId).toBe(pricelistId)
+
+    const [client] = await db.insert(schema.clients).values({
+      tenantId, name: 'Pelanggan Pricelist', defaultPricelistId: pricelistId,
+    }).returning()
+    const clientSale = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      payments: [{ method: 'cash', amount: '20000.00' }],
+      clientId: client.id,
+    })
+    expect(clientSale.status).toBe(201)
+    const clientDetail = await req('GET', `/api/pos-sales/${clientSale.json.posSale.id}`)
+    expect(clientDetail.json.lines[0].unitPrice).toBe('20000.00')
+  }, 90000)
+
   it('isolasi tenant: sale tenant lain tidak terbaca dan tidak bisa direfund (404)', async () => {
     const read = await req('GET', `/api/pos-sales/${splitSaleId}`, undefined, otherTenantId)
     expect(read.status).toBe(404)

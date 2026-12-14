@@ -1,6 +1,7 @@
 import { pgTable, uuid, varchar, decimal, timestamp, boolean, unique, uniqueIndex, integer } from 'drizzle-orm/pg-core'
 import { sql } from 'drizzle-orm'
 import { tenants } from './tenants'
+import { catalogItems } from './catalog-items'
 import { users } from './users'
 import { accounts } from './journal'
 
@@ -31,6 +32,7 @@ export const posConfigs = pgTable('pos_configs', {
   taxRate: decimal('tax_rate', { precision: 5, scale: 2 }),
   businessType: varchar('business_type', { length: 20 }).default('retail').notNull(),
   enableFloorPlan: boolean('enable_floor_plan').default(false).notNull(),
+  globalDiscountEnabled: boolean('global_discount_enabled').default(false).notNull(),
   differenceAccountId: uuid('difference_account_id').references(() => accounts.id, { onDelete: 'set null' }),
   storeId: uuid('store_id').references(() => posStores.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -102,3 +104,29 @@ export const posTables = pgTable('pos_tables', {
 
 export type PosTable = typeof posTables.$inferSelect
 export type NewPosTable = typeof posTables.$inferInsert
+
+export const posPricelists = pgTable('pos_pricelists', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  name: varchar('name', { length: 255 }).notNull(),
+  isDefault: boolean('is_default').default(false).notNull(),
+  isActive: boolean('is_active').default(true).notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+})
+
+export type PosPricelist = typeof posPricelists.$inferSelect
+export type NewPosPricelist = typeof posPricelists.$inferInsert
+
+export const posPricelistItems = pgTable('pos_pricelist_items', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  pricelistId: uuid('pricelist_id').references(() => posPricelists.id, { onDelete: 'cascade' }).notNull(),
+  catalogItemId: uuid('catalog_item_id').references(() => catalogItems.id, { onDelete: 'cascade' }).notNull(),
+  price: decimal('price', { precision: 15, scale: 2 }).notNull(),
+}, (table) => [
+  unique('pos_pricelist_items_pricelist_item_uq').on(table.pricelistId, table.catalogItemId),
+])
+
+export type PosPricelistItem = typeof posPricelistItems.$inferSelect
+export type NewPosPricelistItem = typeof posPricelistItems.$inferInsert

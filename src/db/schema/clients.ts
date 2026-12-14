@@ -34,6 +34,7 @@ export const clients = pgTable('clients', {
 
   // 4. Legalitas & Finansial
   taxId: varchar('tax_id', { length: 50 }),
+  defaultPricelistId: uuid('default_pricelist_id'),
   address: text('address'),
   billingEmail: varchar('billing_email', { length: 255 }),
 
