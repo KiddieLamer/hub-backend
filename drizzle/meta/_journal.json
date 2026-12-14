@@ -435,6 +435,13 @@
       "when": 1797271563380,
       "tag": "0061_v1_pos_multi_store",
       "breakpoints": true
+    },
+    {
+      "idx": 62,
+      "version": "7",
+      "when": 1797272883436,
+      "tag": "0062_v1_pos_line_note",
+      "breakpoints": true
     }
   ]
 }

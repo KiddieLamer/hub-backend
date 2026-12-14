@@ -1,0 +1,1 @@
+ALTER TABLE "pos_sale_lines" ADD COLUMN "note" varchar(500) DEFAULT '' NOT NULL;

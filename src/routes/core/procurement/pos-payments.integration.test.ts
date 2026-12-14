@@ -198,6 +198,16 @@ describe.skipIf(!hasDb)('POS payments + discount + refund integration', () => {
     expect(detail.json.lines[0].unitPrice).toBe('20000.00')
   }, 60000)
 
+  it('customer note per baris tersimpan di snapshot penjualan', async () => {
+    const sale = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1, note: 'Tanpa es, pedas sedang' }],
+      paymentMethod: 'cash',
+    })
+    expect(sale.status).toBe(201)
+    const detail = await req('GET', `/api/pos-sales/${sale.json.posSale.id}`)
+    expect(detail.json.lines[0].note).toBe('Tanpa es, pedas sedang')
+  }, 60000)
+
   it('cash in/out: jurnal ke 9101 dan ekspektasi closing berubah sebesar neto movement', async () => {
     const cin = await req('POST', `/api/pos-sessions/${sessionId}/cash-movements`, {
       direction: 'in', amount: '10000.00', reason: 'Setor modal laci',
@@ -214,8 +224,8 @@ describe.skipIf(!hasDb)('POS payments + discount + refund integration', () => {
     const preview = await req('GET', `/api/pos-sessions/${sessionId}/closing-preview`)
     expect(preview.status).toBe(200)
     expect(preview.json.defaultCashDetails.cashInOutNet).toBe('6000.00')
-    // opening 50000 + tunai posted (override sale 20000; split sale sudah refunded) + neto 6000
-    expect(preview.json.defaultCashDetails.expectedCash).toBe('76000.00')
+    // opening 50000 + tunai posted (override 20000 + note sale 25000; split sale sudah refunded) + neto 6000
+    expect(preview.json.defaultCashDetails.expectedCash).toBe('101000.00')
   }, 60000)
 
   it('konversi invoice: sale berpelanggan menjadi invoice draft sekali saja', async () => {

@@ -38,6 +38,7 @@ const checkoutSchema = z.object({
     locationId: z.string().uuid().nullable().optional(),
     discountPct: z.number().int().min(0).max(100).optional(),
     unitPriceOverride: z.string().regex(/^\d+(\.\d{1,2})?$/).optional(),
+    note: z.string().max(500).optional(),
   })).min(1),
   note: z.string().max(500).optional(),
   tableId: z.string().uuid().nullable().optional(),
@@ -105,15 +106,16 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
   const body = getValidated<typeof checkoutSchema>(c, 'json')!
 
   // Gabungkan baris duplikat per item+reservasi+lokasi+diskon sebelum mutasi.
-  type Agg = { catalogItemId: string; quantity: number; reservationId: string | null; locationId: string | null; discountPct: number; unitPriceOverride: string | null }
+  type Agg = { catalogItemId: string; quantity: number; reservationId: string | null; locationId: string | null; discountPct: number; unitPriceOverride: string | null; note: string }
   const aggregated = new Map<string, Agg>()
   for (const item of body.items) {
     const discountPct = item.discountPct ?? 0
     const unitPriceOverride = item.unitPriceOverride ?? null
-    const key = `${item.catalogItemId}|${item.reservationId ?? ''}|${item.locationId ?? ''}|${discountPct}|${unitPriceOverride ?? ''}`
+    const note = item.note ?? ''
+    const key = `${item.catalogItemId}|${item.reservationId ?? ''}|${item.locationId ?? ''}|${discountPct}|${unitPriceOverride ?? ''}|${note}`
     const prev = aggregated.get(key)
     if (prev) prev.quantity += item.quantity
-    else aggregated.set(key, { catalogItemId: item.catalogItemId, quantity: item.quantity, reservationId: item.reservationId ?? null, locationId: item.locationId ?? null, discountPct, unitPriceOverride })
+    else aggregated.set(key, { catalogItemId: item.catalogItemId, quantity: item.quantity, reservationId: item.reservationId ?? null, locationId: item.locationId ?? null, discountPct, unitPriceOverride, note })
   }
 
   try {
@@ -273,6 +275,7 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
           itemName: String(item.name ?? ''),
           discountPct: entry.discountPct,
           discountAmount: fromCents(discountCents),
+          note: entry.note,
         })
       }
 
@@ -631,7 +634,7 @@ posSalesRouter.post('/:id/invoice', async (c) => {
           invoiceId: inv.id,
           catalogItemId: line.catalogItemId,
           itemName: line.itemName || 'Item POS',
-          description: null,
+          description: line.note || null,
           quantity: String(line.quantity),
           unitPrice: String(line.unitPrice),
           amount: fromCents(amountCents),

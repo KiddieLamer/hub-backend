@@ -53,6 +53,7 @@ export const posSaleLines = pgTable('pos_sale_lines', {
   itemName: varchar('item_name', { length: 255 }).default('').notNull(),
   discountPct: integer('discount_pct').default(0).notNull(),
   discountAmount: decimal('discount_amount', { precision: 15, scale: 2 }).default('0.00').notNull(),
+  note: varchar('note', { length: 500 }).default('').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 })
 
