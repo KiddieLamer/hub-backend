@@ -1,6 +1,7 @@
 import { pgTable, uuid, varchar, text, date, decimal, integer, timestamp, unique, uniqueIndex } from 'drizzle-orm/pg-core'
 import { sql } from 'drizzle-orm'
 import { tenants } from './tenants'
+import { assetModels } from './asset-models'
 import { users } from './users'
 
 export const assets = pgTable('assets', {
@@ -31,6 +32,9 @@ export const assets = pgTable('assets', {
   supplierVendor: varchar('supplier_vendor', { length: 255 }),
   warrantyExpiryDate: date('warranty_expiry_date'),
   depreciationUsefulLifeMonths: integer('depreciation_useful_life_months'),
+  assetModelId: uuid('asset_model_id').references(() => assetModels.id, { onDelete: 'set null' }),
+  residualValue: decimal('residual_value', { precision: 15, scale: 2 }).default('0.00').notNull(),
+  depreciationStartDate: date('depreciation_start_date'),
 
   // 5. Audit & Tracking
   createdAt: timestamp('created_at').defaultNow().notNull(),

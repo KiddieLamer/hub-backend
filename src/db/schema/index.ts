@@ -21,6 +21,8 @@ export { payrollProfiles, type PayrollProfile, type NewPayrollProfile } from './
 export { payrolls, type Payroll, type NewPayroll } from './payrolls'
 export { payrollItems, type PayrollItem, type NewPayrollItem } from './payroll-items'
 export { assets, type Asset, type NewAsset } from './assets'
+export { assetModels, type AssetModel, type NewAssetModel } from './asset-models'
+export { assetDepreciationLines, type AssetDepreciationLine, type NewAssetDepreciationLine } from './asset-depreciation-lines'
 export { assetLogs, type AssetLog, type NewAssetLog } from './asset-logs'
 export { assetMaintenances, type AssetMaintenance, type NewAssetMaintenance } from './asset-maintenances'
 export { purchaseRequests, type PurchaseRequest, type NewPurchaseRequest } from './purchase-requests'

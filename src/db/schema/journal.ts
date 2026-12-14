@@ -26,7 +26,7 @@ export const accounts = pgTable('accounts', {
 
 export type Account = typeof accounts.$inferSelect
 export type NewAccount = typeof accounts.$inferInsert
-export type AccountType = 'receivable' | 'cash' | 'revenue' | 'tax_payable' | 'inventory' | 'payable' | 'expense'
+export type AccountType = 'receivable' | 'cash' | 'revenue' | 'tax_payable' | 'inventory' | 'payable' | 'expense' | 'fixed_asset' | 'accumulated_depreciation'
 
 export const journalEntries = pgTable('journal_entries', {
   id: uuid('id').defaultRandom().primaryKey(),

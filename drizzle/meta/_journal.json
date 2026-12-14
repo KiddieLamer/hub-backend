@@ -372,6 +372,13 @@
       "when": 1797246637188,
       "tag": "0052_v1_leave_allocations",
       "breakpoints": true
+    },
+    {
+      "idx": 53,
+      "version": "7",
+      "when": 1797257381105,
+      "tag": "0053_v1_fixed_assets",
+      "breakpoints": true
     }
   ]
 }

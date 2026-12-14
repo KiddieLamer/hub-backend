@@ -50,7 +50,7 @@ async function resolveFiscalMonth(tenantId: string): Promise<number> {
 }
 
 const PL_TYPES = ['revenue', 'expense']
-const ASSET_TYPES = ['receivable', 'cash', 'inventory']
+const ASSET_TYPES = ['receivable', 'cash', 'inventory', 'fixed_asset', 'accumulated_depreciation']
 const LIABILITY_TYPES = ['payable', 'tax_payable']
 
 function resolveRange(c: any, fiscalMonth = 1): { from: string; to: string } | Response {

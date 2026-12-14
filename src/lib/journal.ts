@@ -27,6 +27,9 @@ const DEFAULT_ACCOUNTS: Array<{ code: string; name: string; type: AccountType }>
   { code: '6101', name: 'Beban Gaji', type: 'expense' },
   { code: '6102', name: 'Beban Pokok Penjualan', type: 'expense' },
   { code: '9101', name: 'Selisih Kas POS', type: 'expense' },
+  { code: '1501', name: 'Aset Tetap', type: 'fixed_asset' },
+  { code: '1591', name: 'Akumulasi Penyusutan', type: 'accumulated_depreciation' },
+  { code: '6103', name: 'Beban Penyusutan', type: 'expense' },
 ]
 
 const ACCOUNT_TYPES: AccountType[] = ['receivable', 'cash', 'revenue', 'tax_payable', 'inventory', 'payable', 'expense']
