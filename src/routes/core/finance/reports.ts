@@ -1,8 +1,8 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { and, eq, isNull, sql } from 'drizzle-orm'
+import { and, asc, eq, isNull, sql } from 'drizzle-orm'
 import { db } from '../../../db'
-import { accounts, analyticAccounts, clients, tenants, vendors, taxPayments, vendorBills } from '../../../db/schema'
+import { accounts, analyticAccounts, clients, tenants, vendors, taxPayments, vendorBills, journalEntries, journalLines, users } from '../../../db/schema'
 import { postJournalEntry, ensureDefaultAccounts, JournalPostingError } from '../../../lib/journal'
 import { recordAudit } from '../../../lib/audit'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
@@ -1150,4 +1150,73 @@ reportsRouter.get('/follow-up', async (c) => {
       count: invoices.length + bills.length,
     },
   })
+})
+
+// ── Journal audit & verifikasi hash chain (data inalterability) ──
+reportsRouter.get('/journal-audit', async (c) => {
+  const tenant = c.get('tenant')
+  const from = c.req.query('from') ?? null
+  const to = c.req.query('to') ?? null
+  const sourceType = c.req.query('sourceType') ?? null
+  const rows = await db.execute(sql`
+    select je.id, je.journal_number, je.entry_date::text as entry_date, je.source_type, je.source_number,
+           je.memo, je.reversal_of_id, je.reversed_by_id, u.full_name as created_by_name,
+           coalesce(sum(jl.debit), 0) as total_debit, count(jl.id)::int as line_count
+    from journal_entries je
+    left join users u on u.id = je.created_by
+    left join journal_lines jl on jl.journal_entry_id = je.id
+    where je.tenant_id = ${tenant.tenantId}
+      ${from ? sql`and je.entry_date >= ${from}` : sql``}
+      ${to ? sql`and je.entry_date <= ${to}` : sql``}
+      ${sourceType ? sql`and je.source_type = ${sourceType}` : sql``}
+    group by je.id, u.full_name
+    order by je.journal_number desc
+    limit 500
+  `)
+  return c.json({
+    entries: (rows as unknown as Array<Record<string, unknown>>).map((r) => ({
+      id: String(r.id), journalNumber: String(r.journal_number), entryDate: String(r.entry_date).slice(0, 10),
+      sourceType: String(r.source_type), sourceNumber: (r.source_number as string | null) ?? null,
+      memo: (r.memo as string | null) ?? null,
+      isReversal: r.reversal_of_id != null,
+      reversed: r.reversed_by_id != null,
+      createdByName: (r.created_by_name as string | null) ?? null,
+      totalDebit: String(r.total_debit), lineCount: Number(r.line_count ?? 0),
+    })),
+  })
+})
+
+reportsRouter.get('/hash-chain/verify', async (c) => {
+  const tenant = c.get('tenant')
+  const { createHash } = await import('node:crypto')
+  const entries = await db.select().from(journalEntries)
+    .where(eq(journalEntries.tenantId, tenant.tenantId))
+    .orderBy(asc(journalEntries.journalNumber))
+  const linesByEntry = await db.select().from(journalLines).where(eq(journalLines.tenantId, tenant.tenantId))
+  const linesMap = new Map<string, typeof linesByEntry>()
+  for (const l of linesByEntry) {
+    const arr = linesMap.get(l.journalEntryId) ?? []
+    arr.push(l)
+    linesMap.set(l.journalEntryId, arr)
+  }
+  let prevHash = 'GENESIS'
+  let checked = 0
+  for (const e of entries) {
+    const lines = (linesMap.get(e.id) ?? []).map((l) => `${l.accountId}:${toCents(String(l.debit))}:${toCents(String(l.credit))}:${l.description ?? ''}:${l.clientId ?? ''}:${l.taxCodeId ?? ''}:${l.analyticAccountId ?? ''}`).sort()
+    const expected = createHash('sha256').update([
+      prevHash, tenant.tenantId, e.journalNumber, String(e.entryDate).slice(0, 10), e.sourceType, e.sourceId,
+      e.memo ?? '', lines.join(';'),
+    ].join('|')).digest('hex')
+    const storedPrev = (e as any).prevHash as string | null
+    const storedHash = (e as any).entryHash as string | null
+    if (storedHash !== null && (storedPrev !== prevHash || storedHash !== expected)) {
+      return c.json({ ok: false, checked, brokenAt: e.journalNumber })
+    }
+    if (storedHash === null) {
+      return c.json({ ok: false, checked, brokenAt: e.journalNumber, reason: 'entry_hash kosong (backfill belum dijalankan)' })
+    }
+    prevHash = expected
+    checked++
+  }
+  return c.json({ ok: true, checked })
 })

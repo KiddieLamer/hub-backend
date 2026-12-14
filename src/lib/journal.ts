@@ -1,6 +1,7 @@
-import { and, asc, eq, isNull } from 'drizzle-orm'
+import { and, asc, desc, eq, isNull, sql } from 'drizzle-orm'
+import { createHash } from 'node:crypto'
 import { db } from '../db'
-import { accounts, analyticAccounts, journalEntries, journalLines, type AccountType } from '../db/schema'
+import { accounts, analyticAccounts, journalEntries, journalLines, tenants, type AccountType } from '../db/schema'
 import { nextDocumentNumber } from './document-sequences'
 import { fromCents, toCents } from './money'
 
@@ -152,9 +153,31 @@ export async function postJournalEntry(tx: Tx, tenantId: string, userId: string,
     throw new JournalPostingError(400, 'Jurnal tidak seimbang')
   }
 
+  // Kunci periode (lock date ala Odoo): entri pada/tidak melewati lock ditolak.
+  const [tenantRow] = await tx.select({ lockDate: tenants.lockDate }).from(tenants).where(eq(tenants.id, tenantId)).limit(1)
+  if (tenantRow?.lockDate && input.entryDate <= String(tenantRow.lockDate).slice(0, 10)) {
+    throw new JournalPostingError(400, `Periode terkunci sampai ${String(tenantRow.lockDate).slice(0, 10)} (lock date)`)
+  }
+
+  // Hash chain data-inalterability: serialisasi posting per tenant.
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${tenantId}))`)
+
   const resolved = await resolveAccounts(tx, tenantId)
   const entryDateObj = new Date(`${input.entryDate}T00:00:00`)
   const journalNumber = await nextDocumentNumber(tx, tenantId, 'journal', entryDateObj)
+
+  const [prevEntry] = await tx.select({ entryHash: journalEntries.entryHash }).from(journalEntries)
+    .where(eq(journalEntries.tenantId, tenantId))
+    .orderBy(desc(journalEntries.journalNumber)).limit(1)
+  const prevHash = prevEntry?.entryHash ?? 'GENESIS'
+  const canonicalLines = input.lines.map((line) => {
+    const accountId = line.accountId ?? resolved[line.accountType as AccountType].id
+    return `${accountId}:${line.debitCents ?? 0n}:${line.creditCents ?? 0n}:${line.description ?? ''}:${line.clientId ?? ''}:${line.taxCodeId ?? ''}:${line.analyticAccountId ?? ''}`
+  }).sort()
+  const entryHash = createHash('sha256').update([
+    prevHash, tenantId, journalNumber, input.entryDate, input.sourceType, input.sourceId,
+    input.memo ?? '', canonicalLines.join(';'),
+  ].join('|')).digest('hex')
 
   const [entry] = await tx
     .insert(journalEntries)
@@ -167,6 +190,8 @@ export async function postJournalEntry(tx: Tx, tenantId: string, userId: string,
       sourceNumber: input.sourceNumber ?? null,
       reversalOfId: input.reversalOfId ?? null,
       memo: input.memo ?? null,
+      prevHash,
+      entryHash,
       createdBy: userId,
     })
     .returning()

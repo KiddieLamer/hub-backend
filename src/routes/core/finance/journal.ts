@@ -2,7 +2,8 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { and, asc, desc, eq, gte, inArray, lte } from 'drizzle-orm'
 import { db } from '../../../db'
-import { accounts, journalEntries, journalLines } from '../../../db/schema'
+import { accounts, journalEntries, journalLines, tenants, fiscalClosings } from '../../../db/schema'
+import { recordAudit } from '../../../lib/audit'
 import { ensureDefaultAccounts } from '../../../lib/journal'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
@@ -139,6 +140,46 @@ async function entriesWithLines(tenantId: string, rows: Array<typeof journalEntr
   }
   return rows.map((r) => ({ ...r, lines: byEntry.get(r.id) ?? [] }))
 }
+
+const lockDateSchema = z.object({ lockDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) })
+journalEntriesRouter.post('/lock-date', validate(lockDateSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof lockDateSchema>(c, 'json')!
+  await db.update(tenants).set({ lockDate: body.lockDate }).where(eq(tenants.id, tenant.tenantId))
+  await recordAudit(c, tenant.tenantId, { action: 'fiscal.lock_date', module: 'finance', newValues: { lockDate: body.lockDate } })
+  return c.json({ lockDate: body.lockDate })
+})
+
+const yearEndSchema = z.object({ year: z.number().int().min(2000).max(2100) })
+journalEntriesRouter.post('/year-end-close', validate(yearEndSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof yearEndSchema>(c, 'json')!
+  const lockDate = `${body.year}-12-31`
+  try {
+    const saved = await db.transaction(async (tx) => {
+      const [row] = await tx.insert(fiscalClosings).values({
+        tenantId: tenant.tenantId, fiscalYear: body.year, lockDate, closedBy: authUser.id,
+      }).returning()
+      await tx.update(tenants).set({ lockDate }).where(eq(tenants.id, tenant.tenantId))
+      return row
+    })
+    await recordAudit(c, tenant.tenantId, { action: 'fiscal.year_end_close', module: 'finance', recordId: saved.id, newValues: { fiscalYear: body.year, lockDate } })
+    return c.json({ fiscalClosing: saved }, 201)
+  } catch (err) {
+    if ((err as { code?: string })?.code === '23505') return c.json({ error: 'Tahun buku sudah ditutup' }, 409)
+    throw err
+  }
+})
+
+journalEntriesRouter.get('/fiscal-closings', async (c) => {
+  const tenant = c.get('tenant')
+  const rows = await db.select().from(fiscalClosings)
+    .where(eq(fiscalClosings.tenantId, tenant.tenantId))
+    .orderBy(desc(fiscalClosings.fiscalYear))
+  return c.json({ fiscalClosings: rows, total: rows.length })
+})
 
 journalEntriesRouter.get('/', async (c) => {
   const tenant = c.get('tenant')
