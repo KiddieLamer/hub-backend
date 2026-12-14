@@ -34,6 +34,9 @@ export const posSales = pgTable('pos_sales', {
   pricelistId: uuid('pricelist_id'),
   tableId: uuid('table_id').references(() => posTables.id, { onDelete: 'set null' }),
   storeId: uuid('store_id').references(() => posStores.id, { onDelete: 'set null' }),
+  kitchenStage: varchar('kitchen_stage', { length: 30 }).default('').notNull(),
+  nextCourse: integer('next_course').default(1).notNull(),
+  tipAmount: decimal('tip_amount', { precision: 15, scale: 2 }).default('0.00').notNull(),
   status: varchar('status', { length: 20 }).default('posted').notNull(),
   soldAt: timestamp('sold_at').defaultNow().notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -62,6 +65,7 @@ export const posSaleLines = pgTable('pos_sale_lines', {
   refundedQuantity: integer('refunded_quantity').default(0).notNull(),
   serialNumbers: jsonb('serial_numbers').$type<string[]>().default([]).notNull(),
   returnedSerialNumbers: jsonb('returned_serial_numbers').$type<string[]>().default([]).notNull(),
+  course: integer('course').default(1).notNull(),
   lotAllocations: jsonb('lot_allocations').$type<Array<{ lotId: string; lotCode: string; quantity: number }>>().default([]).notNull(),
   refundedAmount: decimal('refunded_amount', { precision: 15, scale: 2 }).default('0.00').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -123,3 +127,20 @@ export const loyaltyEntries = pgTable('loyalty_entries', {
 
 export type LoyaltyEntry = typeof loyaltyEntries.$inferSelect
 export type NewLoyaltyEntry = typeof loyaltyEntries.$inferInsert
+
+/** Booking meja resto (reservasi sederhana dari POS). */
+export const posTableBookings = pgTable('pos_table_bookings', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  tableId: uuid('table_id').references(() => posTables.id, { onDelete: 'cascade' }).notNull(),
+  name: varchar('name', { length: 255 }).notNull(),
+  phone: varchar('phone', { length: 50 }),
+  startsAt: timestamp('starts_at').notNull(),
+  guests: integer('guests').default(0).notNull(),
+  status: varchar('status', { length: 30 }).default('booked').notNull(), // booked | checked_in | no_show | done | cancelled
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+})
+
+export type PosTableBooking = typeof posTableBookings.$inferSelect
+export type NewPosTableBooking = typeof posTableBookings.$inferInsert

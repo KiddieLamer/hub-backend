@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { eq, and, desc, sql } from 'drizzle-orm'
 import { db } from '../../../db'
-import { posSessions, posConfigs, posSales, posCashMovements, posTables, posStores, posPricelists, posPricelistItems, posGiftcards, financeTaxCodes, tenants, catalogItems } from '../../../db/schema'
+import { posSessions, posConfigs, posSales, posCashMovements, posTables, posStores, posPricelists, posPricelistItems, posGiftcards, financeTaxCodes, tenants, catalogItems, posTableBookings } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
@@ -408,6 +408,73 @@ posSessionsRouter.patch('/giftcards/:id', async (c) => {
   return c.json({ giftcard: updated })
 })
 
+// ── Booking meja (reservasi sederhana) ──
+const posBookingSchema = z.object({
+  tableId: z.string().uuid(),
+  name: z.string().min(1).max(255),
+  phone: z.string().max(50).optional(),
+  startsAt: z.string().min(10).max(40),
+  guests: z.number().int().min(0).max(100).default(0),
+})
+
+posSessionsRouter.get('/bookings', async (c) => {
+  const tenant = c.get('tenant')
+  const tableId = c.req.query('tableId')
+  const rows = await db.select({
+    id: posTableBookings.id, tableId: posTableBookings.tableId, tableName: posTables.name,
+    name: posTableBookings.name, phone: posTableBookings.phone, startsAt: posTableBookings.startsAt,
+    guests: posTableBookings.guests, status: posTableBookings.status,
+  }).from(posTableBookings)
+    .leftJoin(posTables, eq(posTables.id, posTableBookings.tableId))
+    .where(and(eq(posTableBookings.tenantId, tenant.tenantId), sql`${posTableBookings.status} <> 'cancelled'`, tableId ? eq(posTableBookings.tableId, tableId) : sql`true`))
+    .orderBy(posTableBookings.startsAt)
+  return c.json({ bookings: rows, total: rows.length })
+})
+
+posSessionsRouter.post('/bookings', validate(posBookingSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof posBookingSchema>(c, 'json')!
+  try {
+    const saved = await db.transaction(async (tx) => {
+      const cfg = await ensurePosConfig(tx, tenant.tenantId)
+      if (!cfg.enableFloorPlan) throw new SessionError(409, 'Floor plan tidak aktif di pengaturan POS')
+      const [table] = await tx.select().from(posTables)
+        .where(and(eq(posTables.id, body.tableId), eq(posTables.tenantId, tenant.tenantId), eq(posTables.isActive, true))).limit(1)
+      if (!table) throw new SessionError(404, 'Meja tidak ditemukan di tenant ini')
+      const [row] = await tx.insert(posTableBookings).values({
+        tenantId: tenant.tenantId, tableId: body.tableId, name: body.name.trim(),
+        phone: body.phone ?? null, startsAt: new Date(body.startsAt), guests: body.guests,
+      }).returning()
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_booking.create', module: 'procurement', recordId: row.id,
+        newValues: { tableId: row.tableId, name: row.name, startsAt: row.startsAt },
+      }, auditMeta(c))
+      return row
+    })
+    return c.json({ booking: saved }, 201)
+  } catch (e) {
+    if (e instanceof SessionError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
+})
+
+posSessionsRouter.patch('/bookings/:id', async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
+  const body = (await c.req.json().catch(() => ({}))) as { status?: string }
+  const allowed = ['booked', 'checked_in', 'no_show', 'done', 'cancelled']
+  if (body.status && !allowed.includes(body.status)) return c.json({ error: 'Status booking tidak valid' }, 400)
+  const [existing] = await db.select().from(posTableBookings)
+    .where(and(eq(posTableBookings.id, id), eq(posTableBookings.tenantId, tenant.tenantId))).limit(1)
+  if (!existing) return c.json({ error: 'Booking not found' }, 404)
+  const [updated] = await db.update(posTableBookings).set({
+    ...(body.status !== undefined ? { status: body.status } : {}),
+    updatedAt: new Date(),
+  }).where(eq(posTableBookings.id, id)).returning()
+  return c.json({ booking: updated })
+})
+
 // ── Pengaturan POS per-tenant (PPN opsional, jenis usaha, floor plan) ──
 const posConfigSchema = z.object({
   storeId: z.string().uuid().nullable().optional(),
@@ -415,6 +482,9 @@ const posConfigSchema = z.object({
   loyaltyEnabled: z.boolean().optional(),
   loyaltyEarnAmount: z.string().regex(/^\d+(\.\d{1,2})?$/).optional(),
   loyaltyPointValue: z.string().regex(/^\d+(\.\d{1,2})?$/).optional(),
+  enableTips: z.boolean().optional(),
+  enablePreparation: z.boolean().optional(),
+  selfOrderEnabled: z.boolean().optional(),
   taxEnabled: z.boolean().optional(),
   taxRate: z.string().regex(/^\d{1,3}(\.\d{1,2})?$/).nullable().optional(),
   businessType: z.enum(['retail', 'restaurant']).optional(),
@@ -449,6 +519,9 @@ posSessionsRouter.patch('/config', validate(posConfigSchema, 'json'), async (c) 
         ...(body.loyaltyEnabled !== undefined ? { loyaltyEnabled: body.loyaltyEnabled } : {}),
         ...(body.loyaltyEarnAmount !== undefined ? { loyaltyEarnAmount: body.loyaltyEarnAmount } : {}),
         ...(body.loyaltyPointValue !== undefined ? { loyaltyPointValue: body.loyaltyPointValue } : {}),
+        ...(body.enableTips !== undefined ? { enableTips: body.enableTips } : {}),
+        ...(body.enablePreparation !== undefined ? { enablePreparation: body.enablePreparation } : {}),
+        ...(body.selfOrderEnabled !== undefined ? { selfOrderEnabled: body.selfOrderEnabled } : {}),
         ...(body.taxRate !== undefined ? { taxRate: body.taxRate } : {}),
         ...(body.businessType !== undefined ? { businessType: body.businessType } : {}),
         // Floor plan hanya untuk resto; retail selalu mematikannya.

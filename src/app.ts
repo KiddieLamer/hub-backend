@@ -42,6 +42,7 @@ import bankStatementsRouter from './routes/core/finance/bank-statements'
 import socialPostsRouter from './routes/core/social/posts'
 import { analyticAccountsRouter } from './routes/core/finance/analytic-accounts'
 import { posSalesRouter } from './routes/core/procurement/pos-sales'
+import { posPublicRouter } from './routes/core/procurement/pos-public'
 import posSessionsRouter from './routes/core/procurement/pos-sessions'
 import pickingsRouter from './routes/core/procurement/pickings'
 import { reservationsRouter } from './routes/core/catalog/reservations'
@@ -186,6 +187,7 @@ app.route('/api/catalog/subscriptions', subscriptionsRouter)
 app.route('/api/suppliers', suppliersRouter)
 app.route('/api/pos', posRouter)
 app.route('/api/pos-sales', posSalesRouter)
+app.route('/api/public-pos', posPublicRouter)
 app.route('/api/pos-sessions', posSessionsRouter)
 app.route('/api/stock-pickings', pickingsRouter)
 app.route('/api/stock-movements', stockMovementsRouter)

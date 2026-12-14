@@ -477,6 +477,13 @@
       "when": 1797274644193,
       "tag": "0067_v1_pos_customer_account_loyalty_giftcard",
       "breakpoints": true
+    },
+    {
+      "idx": 68,
+      "version": "7",
+      "when": 1797274988858,
+      "tag": "0068_v1_pos_restaurant_kitchen",
+      "breakpoints": true
     }
   ]
 }

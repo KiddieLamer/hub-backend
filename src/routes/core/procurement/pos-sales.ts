@@ -8,7 +8,7 @@ import { tenantMiddleware, type TenantVariables } from '../../../middleware/tena
 import { validate, getValidated } from '../../../middleware/validate'
 import { platformScopeGuard } from '../../../lib/platform-scope'
 import { applyStockMovement, consumeReservation, StockError } from '../../../lib/stock'
-import { stockReservations, posSales, posSaleLines, posSalePayments, posSessions, clients, catalogItems, invoices, invoiceItems, posConfigs, posTables, posStores, posPricelists, posPricelistItems, financeTaxCodes, tenants, users, stockLots, customerAccountEntries, loyaltyEntries, posGiftcards } from '../../../db/schema'
+import { stockReservations, posSales, posSaleLines, posSalePayments, posSessions, clients, catalogItems, invoices, invoiceItems, posConfigs, posTables, posStores, posPricelists, posPricelistItems, financeTaxCodes, tenants, users, stockLots, customerAccountEntries, loyaltyEntries, posGiftcards, posTableBookings } from '../../../db/schema'
 import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { postJournalEntry, ensureDefaultAccounts, JournalPostingError } from '../../../lib/journal'
 import { fromCents, toCents, lineAmountCents, divRoundHalfUp } from '../../../lib/money'
@@ -52,6 +52,7 @@ const checkoutSchema = z.object({
     giftcardCode: z.string().max(50).optional(),
   })).min(1).max(8).optional(),
   loyaltyRedeemPoints: z.number().int().min(0).max(1000000).optional(),
+  tipAmount: z.string().regex(/^\d+(\.\d{1,2})?$/).optional(),
   clientId: z.string().uuid().nullable().optional(),
   sessionId: z.string().uuid().nullable().optional(),
 })
@@ -284,6 +285,10 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
       if (orderDiscountPct > 0 && !posCfg.globalDiscountEnabled) {
         throw new StockError(400, 'Diskon global tidak aktif di pengaturan POS')
       }
+      const tipCentsInit = body.tipAmount ? toCents(body.tipAmount) : 0n
+      if (tipCentsInit > 0n && !posCfg.enableTips) {
+        throw new StockError(400, 'Tip tidak aktif di pengaturan POS')
+      }
       const redeemPoints = body.loyaltyRedeemPoints ?? 0
       if (redeemPoints > 0) {
         if (!posCfg.loyaltyEnabled) throw new StockError(400, 'Program loyalitas tidak aktif di pengaturan POS')
@@ -466,7 +471,8 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
       const taxCents = effectiveTaxRate !== null
         ? divRoundHalfUp(taxableCents * toCents(effectiveTaxRate), 10000n)
         : 0n
-      const grandCents = taxableCents + taxCents
+      const tipCents = tipCentsInit
+      const grandCents = taxableCents + taxCents + tipCents
 
       await tx.update(posSales)
         .set({
@@ -476,6 +482,7 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
           orderDiscountPct,
           orderDiscountAmount: fromCents(orderDiscountCents),
           pricelistId: resolvedPricelistId,
+          tipAmount: fromCents(tipCents),
         })
         .where(eq(posSales.id, sale.id))
 
@@ -546,7 +553,7 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
           memo: `Penjualan POS ${saleNumber}`,
           lines: [
             ...paymentRows.filter((pay) => pay.amountCents > 0n).map((pay) => paymentDebitLine(pay.method, pay.amountCents, `POS ${saleNumber} · ${pay.method === 'cash' ? 'tunai' : pay.method}`, bankAccountId)),
-            ...(taxableCents > 0n ? [{ accountType: 'revenue' as const, creditCents: taxableCents, description: `POS ${saleNumber}` }] : []),
+            ...(taxableCents + tipCents > 0n ? [{ accountType: 'revenue' as const, creditCents: taxableCents + tipCents, description: tipCents > 0n ? `POS ${saleNumber} (termasuk tip ${fromCents(tipCents)})` : `POS ${saleNumber}` }] : []),
             ...(taxCents > 0n ? [{ accountType: 'tax_payable' as const, creditCents: taxCents, description: `PPN POS ${saleNumber}` }] : []),
             ...(cogsCents > 0n
               ? [
@@ -575,7 +582,7 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
         posSale: {
           id: sale.id, saleNumber, total: fromCents(grandCents), subtotal: fromCents(revenueCents),
           taxAmount: fromCents(taxCents), taxRate: effectiveTaxRate, tableId: body.tableId ?? null,
-          orderDiscountPct, orderDiscountAmount: fromCents(orderDiscountCents), pricelistId: resolvedPricelistId,
+          orderDiscountPct, orderDiscountAmount: fromCents(orderDiscountCents), pricelistId: resolvedPricelistId, tipAmount: fromCents(tipCents),
           storeId: posCfg.storeId ?? sessionStoreId,
           paymentMethod: headerMethod, note: body.note ?? '',
           payments: paymentRows.map((pay) => ({ method: pay.method, amount: fromCents(pay.amountCents) })),
@@ -849,6 +856,27 @@ posSalesRouter.post('/customer-settle', validate(customerSettleSchema, 'json'), 
   }
 })
 
+posSalesRouter.get('/preparation', async (c) => {
+  const tenant = c.get('tenant')
+  const storeId = c.req.query('storeId')
+  const rows = await db.select({
+    id: posSales.id, saleNumber: posSales.saleNumber, total: posSales.total,
+    kitchenStage: posSales.kitchenStage, nextCourse: posSales.nextCourse,
+    tableId: posSales.tableId, tableName: posTables.name,
+    storeId: posSales.storeId, createdAt: posSales.createdAt, note: posSales.note,
+  }).from(posSales)
+    .leftJoin(posTables, eq(posTables.id, posSales.tableId))
+    .where(and(eq(posSales.tenantId, tenant.tenantId), eq(posSales.status, 'kitchen'), storeId ? eq(posSales.storeId, storeId) : sql`true`))
+    .orderBy(asc(posSales.createdAt))
+  const withLines = []
+  for (const row of rows) {
+    const lines = await db.select().from(posSaleLines).where(eq(posSaleLines.posSaleId, row.id))
+    withLines.push({ ...row, lines })
+  }
+  return c.json({ orders: withLines, total: withLines.length })
+})
+
+
 posSalesRouter.get('/:id', async (c) => {
   const tenant = c.get('tenant')
   const { id } = c.req.param()
@@ -866,6 +894,602 @@ posSalesRouter.get('/:id', async (c) => {
   const [cashier] = await db.select({ fullName: users.fullName }).from(users)
     .where(eq(users.id, sale.soldBy)).limit(1)
   return c.json({ posSale: { ...sale, soldByName: cashier?.fullName ?? null }, lines, payments: effectivePayments })
+})
+
+// ── Order dapur (kitchen): dibuat dari register, dibayar belakangan ──
+export type KitchenLineInput = {
+  catalogItemId: string
+  quantity: number
+  discountPct?: number
+  unitPriceOverride?: string | null
+  note?: string
+  serialNumbers?: string[]
+  course?: number
+}
+export type PricedKitchenLine = {
+  catalogItemId: string; itemName: string; quantity: number
+  unitPrice: string; unitCost: string; discountPct: number; discountCents: bigint; netCents: bigint
+  note: string; serialNumbers: string[]; course: number; isTrackInventory: boolean
+}
+
+export async function priceKitchenLines(
+  tx: Tx, tenantId: string, items: KitchenLineInput[], pricelistId: string | null,
+): Promise<PricedKitchenLine[]> {
+  const prices = new Map<string, string>()
+  if (pricelistId) {
+    const rows = await tx.select().from(posPricelistItems)
+      .where(and(eq(posPricelistItems.pricelistId, pricelistId), eq(posPricelistItems.tenantId, tenantId)))
+    for (const r of rows) prices.set(r.catalogItemId, String(r.price))
+  }
+  const lines: PricedKitchenLine[] = []
+  for (const item of items) {
+    const [row] = await tx.select().from(catalogItems)
+      .where(and(eq(catalogItems.id, item.catalogItemId), eq(catalogItems.tenantId, tenantId))).limit(1)
+    if (!row) throw new StockError(404, 'Catalog item not found')
+    const base = prices.get(item.catalogItemId) ?? String(row.price)
+    let eff = base
+    if (item.unitPriceOverride) {
+      const oc = toCents(item.unitPriceOverride)
+      if (oc <= 0n || oc > toCents(base)) throw new StockError(400, 'Harga override harus > 0 dan tidak melebihi harga dasar')
+      eff = fromCents(oc)
+    }
+    const gross = lineAmountCents(item.quantity, eff)
+    const discountCents = (item.discountPct ?? 0) > 0 ? divRoundHalfUp(gross * BigInt(item.discountPct ?? 0), 100n) : 0n
+    lines.push({
+      catalogItemId: item.catalogItemId, itemName: String(row.name ?? ''), quantity: item.quantity,
+      unitPrice: eff, unitCost: String(row.costPrice), discountPct: item.discountPct ?? 0,
+      discountCents, netCents: gross - discountCents,
+      note: item.note ?? '', serialNumbers: item.serialNumbers ?? [], course: Math.max(1, item.course ?? 1),
+      isTrackInventory: Boolean(row.isTrackInventory),
+    })
+  }
+  return lines
+}
+
+export function computeKitchenTotals(netCentsSum: bigint, orderDiscountPct: number, taxRate: string | null) {
+  const orderDiscountCents = orderDiscountPct > 0 ? divRoundHalfUp(netCentsSum * BigInt(orderDiscountPct), 100n) : 0n
+  const taxable = netCentsSum - orderDiscountCents
+  const taxCents = taxRate !== null ? divRoundHalfUp(taxable * toCents(taxRate), 10000n) : 0n
+  return { orderDiscountCents, taxableCents: taxable, taxCents, grandCents: taxable + taxCents }
+}
+
+export async function createKitchenSaleInternal(
+  tx: Tx, tenantId: string, userId: string | null,
+  opts: {
+    items: KitchenLineInput[]; clientId?: string | null; tableId?: string | null
+    pricelistId?: string | null; orderDiscountPct?: number; note?: string
+    sessionId: string; storeId?: string | null
+  },
+) {
+  const posCfg = await ensurePosConfig(tx, tenantId)
+  const [sessionRow] = await tx.select().from(posSessions)
+    .where(and(eq(posSessions.id, opts.sessionId), eq(posSessions.tenantId, tenantId))).limit(1)
+  if (!sessionRow) throw new StockError(404, 'POS session not found')
+  const soldByUserId = userId ?? sessionRow.openedBy
+  let resolvedPricelistId: string | null = opts.pricelistId ?? null
+  if (!resolvedPricelistId && opts.clientId) {
+    const [clientRow] = await tx.select({ defaultPricelistId: clients.defaultPricelistId }).from(clients)
+      .where(and(eq(clients.id, opts.clientId), eq(clients.tenantId, tenantId))).limit(1)
+    resolvedPricelistId = clientRow?.defaultPricelistId ?? null
+  }
+  if (resolvedPricelistId) {
+    const [pl] = await tx.select().from(posPricelists)
+      .where(and(eq(posPricelists.id, resolvedPricelistId), eq(posPricelists.tenantId, tenantId), eq(posPricelists.isActive, true))).limit(1)
+    if (!pl) throw new StockError(404, 'Pricelist tidak ditemukan di tenant ini')
+  }
+  const orderDiscountPct = opts.orderDiscountPct ?? 0
+  if (orderDiscountPct > 0 && !posCfg.globalDiscountEnabled) {
+    throw new StockError(400, 'Diskon global tidak aktif di pengaturan POS')
+  }
+  const priced = await priceKitchenLines(tx, tenantId, opts.items, resolvedPricelistId)
+  const revenueCents = priced.reduce((a, l) => a + l.netCents, 0n)
+  const effectiveTaxRate = posCfg.taxEnabled ? await resolveEffectiveTaxRate(tx, tenantId, posCfg) : null
+  const totals = computeKitchenTotals(revenueCents, orderDiscountPct, effectiveTaxRate)
+
+  const saleNumber = await nextDocumentNumber(tx, tenantId, 'pos_sale', new Date())
+  const [sale] = await tx.insert(posSales).values({
+    tenantId,
+    saleNumber,
+    clientId: opts.clientId ?? null,
+    sessionId: opts.sessionId,
+    soldBy: soldByUserId,
+    paymentMethod: 'kitchen',
+    note: opts.note ?? '',
+    tableId: opts.tableId ?? null,
+    storeId: opts.storeId ?? posCfg.storeId ?? sessionRow.storeId ?? null,
+    total: fromCents(totals.grandCents),
+    taxAmount: fromCents(totals.taxCents),
+    taxRate: effectiveTaxRate,
+    orderDiscountPct,
+    orderDiscountAmount: fromCents(totals.orderDiscountCents),
+    pricelistId: resolvedPricelistId,
+    status: 'kitchen',
+    kitchenStage: 'to_prepare',
+    nextCourse: 1,
+  }).returning()
+
+  for (const line of priced) {
+    await tx.insert(posSaleLines).values({
+      tenantId,
+      posSaleId: sale.id,
+      catalogItemId: line.catalogItemId,
+      quantity: line.quantity,
+      unitPrice: line.unitPrice,
+      unitCost: line.unitCost,
+      itemName: line.itemName,
+      discountPct: line.discountPct,
+      discountAmount: fromCents(line.discountCents),
+      note: line.note,
+      serialNumbers: line.serialNumbers,
+      course: line.course,
+    })
+  }
+  return { sale, priced, totals }
+}
+
+const kitchenLineSchema = z.object({
+  catalogItemId: z.string().uuid(),
+  quantity: z.number().int().positive(),
+  discountPct: z.number().int().min(0).max(100).optional(),
+  unitPriceOverride: z.string().regex(/^\d+(\.\d{1,2})?$/).optional(),
+  note: z.string().max(500).optional(),
+  serialNumbers: z.array(z.string().min(1).max(100)).max(1000).optional(),
+  course: z.number().int().min(1).max(20).optional(),
+})
+const kitchenCreateSchema = z.object({
+  items: z.array(kitchenLineSchema).min(1),
+  clientId: z.string().uuid().nullable().optional(),
+  tableId: z.string().uuid().nullable().optional(),
+  pricelistId: z.string().uuid().nullable().optional(),
+  orderDiscountPct: z.number().int().min(0).max(100).optional(),
+  note: z.string().max(500).optional(),
+  sessionId: z.string().uuid().nullable().optional(),
+})
+
+posSalesRouter.post('/kitchen', validate(kitchenCreateSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof kitchenCreateSchema>(c, 'json')!
+  try {
+    const result = await db.transaction(async (tx) => {
+      const posCfg = await ensurePosConfig(tx, tenant.tenantId)
+      if (body.tableId) {
+        if (!posCfg.enableFloorPlan) throw new StockError(400, 'Floor plan tidak aktif di pengaturan POS')
+        const [table] = await tx.select().from(posTables)
+          .where(and(eq(posTables.id, body.tableId), eq(posTables.tenantId, tenant.tenantId), eq(posTables.isActive, true))).limit(1)
+        if (!table) throw new StockError(404, 'Meja tidak ditemukan di tenant ini')
+      }
+      if (body.clientId) {
+        const [client] = await tx.select().from(clients)
+          .where(and(eq(clients.id, body.clientId), eq(clients.tenantId, tenant.tenantId), isNull(clients.deletedAt))).limit(1)
+        if (!client) throw new StockError(404, 'Client not found in this tenant')
+      }
+      let sessionId: string
+      let sessionStoreId: string | null = null
+      if (body.sessionId) {
+        const [sRow] = await tx.select().from(posSessions)
+          .where(and(eq(posSessions.id, body.sessionId), eq(posSessions.tenantId, tenant.tenantId))).limit(1)
+        if (!sRow) throw new StockError(404, 'POS session not found')
+        if (sRow.state !== 'opened') throw new StockError(409, `Sesi berstatus ${sRow.state}`)
+        sessionId = sRow.id; sessionStoreId = sRow.storeId ?? null
+      } else {
+        const [sRow] = await tx.select().from(posSessions)
+          .where(and(eq(posSessions.tenantId, tenant.tenantId), eq(posSessions.state, 'opened'))).limit(1)
+        if (!sRow) throw new StockError(409, 'Tidak ada sesi POS yang opened — buka sesi terlebih dahulu')
+        sessionId = sRow.id; sessionStoreId = sRow.storeId ?? null
+      }
+      const { sale } = await createKitchenSaleInternal(tx, tenant.tenantId, authUser.id, {
+        items: body.items, clientId: body.clientId ?? null, tableId: body.tableId ?? null,
+        pricelistId: body.pricelistId ?? null, orderDiscountPct: body.orderDiscountPct ?? 0,
+        note: body.note, sessionId, storeId: posCfg.storeId ?? sessionStoreId,
+      })
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_sale.kitchen_create', module: 'procurement', recordId: sale.id,
+        newValues: { saleNumber: sale.saleNumber, total: sale.total },
+      }, auditMeta(c))
+      const lines = await tx.select().from(posSaleLines).where(eq(posSaleLines.posSaleId, sale.id))
+      return { posSale: sale, lines }
+    })
+    return c.json(result, 201)
+  } catch (err) {
+    if (err instanceof StockError) return c.json({ error: err.message }, err.status)
+    if (err instanceof JournalPostingError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
+})
+
+const payKitchenSchema = z.object({
+  payments: z.array(z.object({
+    method: z.enum(paymentMethods),
+    amount: z.string().regex(/^\d+(\.\d{1,2})?$/),
+    giftcardCode: z.string().max(50).optional(),
+  })).min(1).max(8),
+  tipAmount: z.string().regex(/^\d+(\.\d{1,2})?$/).optional(),
+})
+
+/** Bayar order dapur: potong stok (serial/lot), jurnal, status posted. */
+posSalesRouter.post('/:id/pay', validate(payKitchenSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id } = c.req.param()
+  const body = getValidated<typeof payKitchenSchema>(c, 'json')!
+  try {
+    const result = await db.transaction(async (tx) => {
+      const rows = await tx.execute(sql`
+        select id, sale_number, status, total, tax_amount, client_id, session_id from pos_sales
+        where id = ${id} and tenant_id = ${tenant.tenantId}
+        for update
+      `)
+      const sale = (rows as unknown as Array<Record<string, unknown>>)[0] as
+        | { id: string; sale_number: string; status: string; total: string; tax_amount: string; client_id: string | null; session_id: string | null }
+        | undefined
+      if (!sale) throw new StockError(404, 'POS sale not found')
+      if (sale.status !== 'kitchen') throw new StockError(409, `Penjualan berstatus ${sale.status} tidak dapat dibayar dari dapur`)
+
+      const posCfg = await ensurePosConfig(tx, tenant.tenantId)
+      const tipCents = body.tipAmount ? toCents(body.tipAmount) : 0n
+      if (tipCents > 0n && !posCfg.enableTips) throw new StockError(400, 'Tip tidak aktif di pengaturan POS')
+      const saleTotalCents = toCents(sale.total)
+      const grandDue = saleTotalCents + tipCents
+      const paymentsAlloc: RefundAlloc[] = body.payments.map((pay) => ({ method: pay.method as string, amountCents: toCents(pay.amount) }))
+      const paySum = paymentsAlloc.reduce((a, pay) => a + pay.amountCents, 0n)
+      if (paySum !== grandDue) {
+        throw new StockError(400, `Jumlah pembayaran (${fromCents(paySum)}) harus sama dengan total (${fromCents(grandDue)})`)
+      }
+      const accountCents = paymentsAlloc.filter((p) => p.method === 'account').reduce((a, p) => a + p.amountCents, 0n)
+      if (accountCents > 0n && !sale.client_id) throw new StockError(400, 'Pembayaran akun membutuhkan pelanggan pada order')
+
+      const lines = await tx.select().from(posSaleLines)
+        .where(and(eq(posSaleLines.posSaleId, id), eq(posSaleLines.tenantId, tenant.tenantId)))
+      let cogsCents = 0n
+      for (const line of lines) {
+        const [item] = await tx.select().from(catalogItems)
+          .where(and(eq(catalogItems.id, line.catalogItemId), eq(catalogItems.tenantId, tenant.tenantId))).limit(1)
+        if (!item) throw new StockError(404, 'Catalog item not found')
+        if (item.isTrackInventory) cogsCents += lineAmountCents(line.quantity, String(line.unitCost))
+        await applyStockMovement(tx, tenant.tenantId, {
+          itemId: line.catalogItemId,
+          delta: -line.quantity,
+          locationId: line.locationId ?? undefined,
+          movementType: 'out_pos',
+          performedBy: authUser.id,
+          notes: `POS checkout (order dapur ${sale.sale_number})`,
+        })
+        const serials = (line.serialNumbers as string[] | null) ?? []
+        if (item.trackSerial) {
+          if (serials.length > 0 && serials.length !== line.quantity) {
+            throw new StockError(400, `Nomor seri untuk ${line.itemName} belum lengkap`)
+          }
+          const allocs = await consumeSerialLots(tx, tenant.tenantId, line.catalogItemId, serials)
+          await tx.update(posSaleLines).set({ lotAllocations: allocs }).where(eq(posSaleLines.id, line.id))
+        } else if (item.isTrackInventory) {
+          const allocs = await consumeFifoLots(tx, tenant.tenantId, line.catalogItemId, line.quantity, line.locationId)
+          await tx.update(posSaleLines).set({ lotAllocations: allocs }).where(eq(posSaleLines.id, line.id))
+        }
+      }
+
+      // Giftcard dipotong; akun dicatat sebagai charge.
+      let gi = 0
+      for (const pay of body.payments) {
+        if (pay.method !== 'giftcard') { gi++; continue }
+        if (!pay.giftcardCode) throw new StockError(400, 'Kode kartu hadiah wajib diisi')
+        const card = await resolveGiftcardForUpdate(tx, tenant.tenantId, pay.giftcardCode)
+        const amt = paymentsAlloc[gi].amountCents
+        if (toCents(card.balance) < amt) throw new StockError(400, 'Saldo kartu hadiah tidak mencukupi')
+        await tx.update(posGiftcards).set({ balance: fromCents(toCents(card.balance) - amt), updatedAt: new Date() }).where(eq(posGiftcards.id, card.id))
+        paymentsAlloc[gi].giftcardId = card.id
+        gi++
+      }
+      for (const alloc of paymentsAlloc) {
+        await tx.insert(posSalePayments).values({
+          tenantId: tenant.tenantId, posSaleId: sale.id, method: alloc.method,
+          amount: fromCents(alloc.amountCents), giftcardId: alloc.giftcardId ?? null,
+        })
+      }
+      if (accountCents > 0n && sale.client_id) {
+        await tx.insert(customerAccountEntries).values({
+          tenantId: tenant.tenantId, clientId: sale.client_id, kind: 'charge',
+          amount: fromCents(accountCents), settledAmount: '0.00', saleId: sale.id, createdBy: authUser.id,
+        })
+      }
+
+      const taxCents = toCents(sale.tax_amount ?? '0.00')
+      const netCents = saleTotalCents - taxCents
+      if (grandDue > 0n) {
+        const cogsAccountId = cogsCents > 0n ? await resolveCogsAccountId(tx, tenant.tenantId) : null
+        const bankAccountId = paymentsAlloc.some((pay) => pay.method !== 'cash' && pay.method !== 'account' && pay.method !== 'giftcard')
+          ? await resolveAccountIdByCode(tx, tenant.tenantId, '1001') : null
+        await postJournalEntry(tx, tenant.tenantId, authUser.id, {
+          entryDate: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date()),
+          sourceType: 'pos_sale',
+          sourceId: sale.id,
+          sourceNumber: sale.sale_number,
+          memo: `Penjualan POS ${sale.sale_number} (order dapur dibayar)`,
+          lines: [
+            ...paymentsAlloc.filter((pay) => pay.amountCents > 0n).map((pay) => paymentDebitLine(pay.method, pay.amountCents, `POS ${sale.sale_number} · ${pay.method === 'cash' ? 'tunai' : pay.method}`, bankAccountId)),
+            ...(netCents + tipCents > 0n ? [{ accountType: 'revenue' as const, creditCents: netCents + tipCents, description: `POS ${sale.sale_number}` }] : []),
+            ...(taxCents > 0n ? [{ accountType: 'tax_payable' as const, creditCents: taxCents, description: `PPN POS ${sale.sale_number}` }] : []),
+            ...(cogsCents > 0n
+              ? [
+                  { accountId: cogsAccountId as string, debitCents: cogsCents, description: `HPP POS ${sale.sale_number}` },
+                  { accountType: 'inventory' as const, creditCents: cogsCents, description: `HPP POS ${sale.sale_number}` },
+                ]
+              : []),
+          ],
+        })
+      }
+
+      // Poin loyalitas diperoleh dari neto (sebelum tip).
+      let loyaltyEarned = 0
+      if (posCfg.loyaltyEnabled && sale.client_id) {
+        const earnUnit = toCents(String(posCfg.loyaltyEarnAmount))
+        if (earnUnit > 0n) {
+          loyaltyEarned = Number(netCents / earnUnit)
+          if (loyaltyEarned > 0) {
+            await tx.insert(loyaltyEntries).values({
+              tenantId: tenant.tenantId, clientId: sale.client_id, kind: 'earn', points: loyaltyEarned, saleId: sale.id,
+            })
+          }
+        }
+      }
+
+      const [updated] = await tx.update(posSales).set({
+        status: 'posted',
+        kitchenStage: '',
+        total: fromCents(grandDue),
+        tipAmount: fromCents(tipCents + toCents('0.00')),
+      }).where(eq(posSales.id, sale.id)).returning()
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_sale.pay_kitchen', module: 'procurement', recordId: sale.id,
+        oldValues: { status: 'kitchen' },
+        newValues: { status: 'posted', grandTotal: fromCents(grandDue), tip: fromCents(tipCents), loyaltyEarned },
+      }, auditMeta(c))
+      return { posSale: { ...updated, loyaltyPointsEarned: loyaltyEarned } }
+    })
+    return c.json(result)
+  } catch (err) {
+    if (err instanceof StockError) return c.json({ error: err.message }, err.status)
+    if (err instanceof JournalPostingError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
+})
+
+// ── Preparation display & operasi order dapur ──
+async function loadKitchenSale(tx: Tx, tenantId: string, id: string) {
+  const rows = await tx.execute(sql`
+    select id, sale_number, status, total, tax_amount, tax_rate, order_discount_pct,
+           kitchen_stage, next_course, table_id, client_id, session_id, store_id, pricelist_id, order_discount_pct
+    from pos_sales where id = ${id} and tenant_id = ${tenantId}
+    for update
+  `)
+  const sale = (rows as unknown as Array<Record<string, unknown>>)[0] as Record<string, any> | undefined
+  if (!sale) throw new StockError(404, 'POS sale not found')
+  if (sale.status !== 'kitchen') throw new StockError(409, `Penjualan berstatus ${sale.status} bukan order dapur`)
+  return sale
+}
+
+async function recomputeKitchenTotals(tx: Tx, saleId: string, orderDiscountPct: number, taxRate: string | null) {
+  const lines = await tx.select().from(posSaleLines).where(eq(posSaleLines.posSaleId, saleId))
+  const revenue = lines.reduce((a, l) => a + (lineAmountCents(l.quantity, String(l.unitPrice)) - toCents(String(l.discountAmount ?? '0.00'))), 0n)
+  const totals = computeKitchenTotals(revenue, orderDiscountPct, taxRate)
+  await tx.update(posSales).set({
+    total: fromCents(totals.grandCents),
+    taxAmount: fromCents(totals.taxCents),
+    taxRate,
+    orderDiscountAmount: fromCents(totals.orderDiscountCents),
+  }).where(eq(posSales.id, saleId))
+  return totals
+}
+
+const preparationStageSchema = z.object({ stage: z.enum(['to_prepare', 'ready', 'completed']) })
+posSalesRouter.post('/:id/preparation', validate(preparationStageSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id } = c.req.param()
+  const body = getValidated<typeof preparationStageSchema>(c, 'json')!
+  const allowed: Record<string, string[]> = {
+    to_prepare: ['ready'],
+    ready: ['completed', 'to_prepare'],
+    completed: ['ready'],
+  }
+  try {
+    const updated = await db.transaction(async (tx) => {
+      const sale = await loadKitchenSale(tx, tenant.tenantId, id)
+      const current = String(sale.kitchen_stage || 'to_prepare')
+      if (!(allowed[current] ?? []).includes(body.stage)) {
+        throw new StockError(409, `Transisi tahap ${current} ke ${body.stage} tidak valid`)
+      }
+      const [out] = await tx.update(posSales).set({ kitchenStage: body.stage }).where(eq(posSales.id, id)).returning()
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_sale.preparation_stage', module: 'procurement', recordId: id,
+        oldValues: { stage: current }, newValues: { stage: body.stage },
+      }, auditMeta(c))
+      return out
+    })
+    return c.json({ posSale: updated })
+  } catch (err) {
+    if (err instanceof StockError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
+})
+
+posSalesRouter.post('/:id/fire-course', async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
+  try {
+    const updated = await db.transaction(async (tx) => {
+      const sale = await loadKitchenSale(tx, tenant.tenantId, id)
+      const lines = await tx.select().from(posSaleLines).where(eq(posSaleLines.posSaleId, id))
+      const maxCourse = lines.reduce((a, l) => Math.max(a, l.course), 1)
+      const next = Number(sale.next_course ?? 1)
+      if (next >= maxCourse) throw new StockError(409, 'Semua course sudah dikirim')
+      const [out] = await tx.update(posSales).set({ nextCourse: next + 1 }).where(eq(posSales.id, id)).returning()
+      return out
+    })
+    return c.json({ posSale: updated })
+  } catch (err) {
+    if (err instanceof StockError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
+})
+
+const transferTableSchema = z.object({ tableId: z.string().uuid().nullable() })
+posSalesRouter.patch('/:id/table', validate(transferTableSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
+  const body = getValidated<typeof transferTableSchema>(c, 'json')!
+  try {
+    const updated = await db.transaction(async (tx) => {
+      const sale = await loadKitchenSale(tx, tenant.tenantId, id)
+      void sale
+      if (body.tableId) {
+        const posCfg = await ensurePosConfig(tx, tenant.tenantId)
+        if (!posCfg.enableFloorPlan) throw new StockError(400, 'Floor plan tidak aktif di pengaturan POS')
+        const [table] = await tx.select().from(posTables)
+          .where(and(eq(posTables.id, body.tableId), eq(posTables.tenantId, tenant.tenantId), eq(posTables.isActive, true))).limit(1)
+        if (!table) throw new StockError(404, 'Meja tidak ditemukan di tenant ini')
+      }
+      const [out] = await tx.update(posSales).set({ tableId: body.tableId }).where(eq(posSales.id, id)).returning()
+      return out
+    })
+    return c.json({ posSale: updated })
+  } catch (err) {
+    if (err instanceof StockError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
+})
+
+const splitSchema = z.object({
+  splits: z.array(z.object({
+    lines: z.array(z.object({
+      lineId: z.string().uuid(),
+      quantity: z.number().int().positive(),
+      serialNumbers: z.array(z.string().min(1).max(100)).optional(),
+    })).min(1),
+  })).min(1).max(10),
+})
+
+posSalesRouter.post('/:id/split', validate(splitSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id } = c.req.param()
+  const body = getValidated<typeof splitSchema>(c, 'json')!
+  try {
+    const result = await db.transaction(async (tx) => {
+      const source = await loadKitchenSale(tx, tenant.tenantId, id)
+      const created: Array<Record<string, unknown>> = []
+      for (const split of body.splits) {
+        const items: KitchenLineInput[] = []
+        for (const part of split.lines) {
+          const [line] = await tx.select().from(posSaleLines).where(eq(posSaleLines.id, part.lineId)).limit(1)
+          if (!line || line.posSaleId !== id) throw new StockError(404, 'Baris penjualan tidak ditemukan')
+          if (part.quantity > line.quantity) throw new StockError(400, 'Qty split melebihi kuantitas baris')
+          const lineSerials = (line.serialNumbers as string[] | null) ?? []
+          let serials: string[] = []
+          if (lineSerials.length > 0) {
+            serials = part.serialNumbers ?? lineSerials.slice(0, part.quantity)
+            if (serials.length !== part.quantity) throw new StockError(400, 'Nomor seri split harus sejumlah kuantitas split')
+            for (const sn of serials) if (!lineSerials.includes(sn)) throw new StockError(400, `Nomor seri ${sn} bukan milik baris ini`)
+          }
+          items.push({
+            catalogItemId: line.catalogItemId, quantity: part.quantity,
+            discountPct: line.discountPct, unitPriceOverride: String(line.unitPrice), note: line.note,
+            serialNumbers: serials, course: line.course,
+          })
+        }
+        const { sale: sub } = await createKitchenSaleInternal(tx, tenant.tenantId, authUser.id, {
+          items,
+          clientId: source.client_id ?? null,
+          tableId: source.table_id ?? null,
+          pricelistId: source.pricelist_id ?? null,
+          orderDiscountPct: Number(source.order_discount_pct ?? 0),
+          note: String(source.note ?? ''),
+          sessionId: String(source.session_id),
+          storeId: source.store_id ?? null,
+        })
+        // Kurangi baris sumber sesuai yang dipindah.
+        for (const part of split.lines) {
+          const [line] = await tx.select().from(posSaleLines).where(eq(posSaleLines.id, part.lineId)).limit(1)
+          const remainingSerials = ((line!.serialNumbers as string[] | null) ?? []).filter((sn) => {
+            const moved = items.find((i) => i.catalogItemId === line!.catalogItemId)?.serialNumbers ?? []
+            return !moved.includes(sn)
+          })
+          if (line!.quantity - part.quantity <= 0) {
+            await tx.delete(posSaleLines).where(eq(posSaleLines.id, part.lineId))
+          } else {
+            await tx.update(posSaleLines).set({
+              quantity: line!.quantity - part.quantity,
+              serialNumbers: remainingSerials,
+            }).where(eq(posSaleLines.id, part.lineId))
+          }
+        }
+        await recomputeKitchenTotals(tx, sub.id, Number(source.order_discount_pct ?? 0), source.tax_rate != null ? String(source.tax_rate) : null)
+        created.push({ id: sub.id, saleNumber: sub.saleNumber })
+      }
+      const remainingLines = await tx.select().from(posSaleLines).where(eq(posSaleLines.posSaleId, id))
+      if (remainingLines.length === 0) {
+        await tx.update(posSales).set({ status: 'cancelled', kitchenStage: '' }).where(eq(posSales.id, id))
+      } else {
+        await recomputeKitchenTotals(tx, id, Number(source.order_discount_pct ?? 0), source.tax_rate != null ? String(source.tax_rate) : null)
+      }
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_sale.split', module: 'procurement', recordId: id,
+        newValues: { created: created.map((x) => x.id) },
+      }, auditMeta(c))
+      return { created }
+    })
+    return c.json(result, 201)
+  } catch (err) {
+    if (err instanceof StockError) return c.json({ error: err.message }, err.status)
+    if (err instanceof JournalPostingError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
+})
+
+const mergeSchema = z.object({ otherId: z.string().uuid() })
+posSalesRouter.post('/:id/merge', validate(mergeSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id } = c.req.param()
+  const body = getValidated<typeof mergeSchema>(c, 'json')!
+  if (body.otherId === id) return c.json({ error: 'Order tidak dapat digabung dengan dirinya sendiri' }, 400)
+  try {
+    const result = await db.transaction(async (tx) => {
+      const target = await loadKitchenSale(tx, tenant.tenantId, id)
+      const other = await loadKitchenSale(tx, tenant.tenantId, body.otherId)
+      const targetLines = await tx.select().from(posSaleLines).where(eq(posSaleLines.posSaleId, id))
+      const otherLines = await tx.select().from(posSaleLines).where(eq(posSaleLines.posSaleId, body.otherId))
+      for (const line of otherLines) {
+        const match = targetLines.find((t) =>
+          t.catalogItemId === line.catalogItemId && String(t.unitPrice) === String(line.unitPrice) &&
+          t.discountPct === line.discountPct && t.note === line.note && t.course === line.course &&
+          (((t.serialNumbers as string[] | null) ?? []).length === 0) && (((line.serialNumbers as string[] | null) ?? []).length === 0))
+        if (match) {
+          await tx.update(posSaleLines).set({ quantity: match.quantity + line.quantity }).where(eq(posSaleLines.id, match.id))
+          match.quantity += line.quantity
+        } else {
+          await tx.insert(posSaleLines).values({
+            tenantId: tenant.tenantId, posSaleId: id, catalogItemId: line.catalogItemId,
+            quantity: line.quantity, unitPrice: line.unitPrice, unitCost: line.unitCost,
+            itemName: line.itemName, discountPct: line.discountPct, discountAmount: line.discountAmount,
+            note: line.note, serialNumbers: line.serialNumbers, course: line.course,
+          })
+        }
+      }
+      await tx.update(posSales).set({ status: 'cancelled', kitchenStage: '' }).where(eq(posSales.id, body.otherId))
+      await recomputeKitchenTotals(tx, id, Number(target.order_discount_pct ?? 0), target.tax_rate != null ? String(target.tax_rate) : null)
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_sale.merge', module: 'procurement', recordId: id,
+        newValues: { mergedFrom: body.otherId },
+      }, auditMeta(c))
+      const [updated] = await tx.select().from(posSales).where(eq(posSales.id, id)).limit(1)
+      return { posSale: updated }
+    })
+    return c.json(result)
+  } catch (err) {
+    if (err instanceof StockError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
 })
 
 const refundPaymentsSchema = z.array(z.object({
@@ -888,7 +1512,7 @@ const fullRefundSchema = z.object({ reason: z.string().max(500).optional() })
 
 type RefundSaleRow = {
   id: string; sale_number: string; status: string; total: string; payment_method: string
-  tax_amount: string; refunded_amount: string; refunded_tax_amount: string; order_discount_amount: string; client_id: string | null
+  tax_amount: string; refunded_amount: string; refunded_tax_amount: string; order_discount_amount: string; client_id: string | null; tip_amount: string
 }
 
 /** Neto efektif satu baris sesudah alokasi diskon global prorata. */
@@ -918,7 +1542,7 @@ async function executeRefund(
 ) {
   const saleTotalCents = toCents(sale.total)
   const saleTaxCents = toCents(sale.tax_amount ?? '0.00')
-  const saleNetCents = saleTotalCents - saleTaxCents
+  const saleNetCents = saleTotalCents - saleTaxCents - toCents(sale.tip_amount ?? '0.00')
   const orderDiscountCents = toCents(sale.order_discount_amount ?? '0.00')
   const revenueBeforeOrderDiscCents = saleNetCents + orderDiscountCents
 
@@ -1068,7 +1692,7 @@ async function executeRefund(
 
 async function loadRefundSale(tx: Tx, tenantId: string, id: string): Promise<RefundSaleRow> {
   const rows = await tx.execute(sql`
-    select id, sale_number, status, total, payment_method, tax_amount, refunded_amount, refunded_tax_amount, order_discount_amount, client_id from pos_sales
+    select id, sale_number, status, total, payment_method, tax_amount, refunded_amount, refunded_tax_amount, order_discount_amount, client_id, tip_amount from pos_sales
     where id = ${id} and tenant_id = ${tenantId}
     for update
   `)

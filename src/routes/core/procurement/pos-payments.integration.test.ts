@@ -618,6 +618,104 @@ describe.skipIf(!hasDb)('POS payments + discount + refund integration', () => {
     expect(overdraw.status).toBe(400)
   }, 120000)
 
+  it('resto: order dapur + preparation + split/merge/transfer + bayar dengan tip + booking + self-order publik', async () => {
+    const cfg = await req('PATCH', '/api/pos-sessions/config', {
+      businessType: 'restaurant', enableFloorPlan: true, enableTips: true, enablePreparation: true, selfOrderEnabled: true,
+    })
+    expect(cfg.status).toBe(200)
+
+    const tables = await req('GET', '/api/pos-sessions/tables')
+    const tableId = tables.json.tables[0].id
+    const table2Res = await req('POST', '/api/pos-sessions/tables', { name: 'Meja 2', seats: 2 })
+    expect(table2Res.status).toBe(201)
+    const table2Id = table2Res.json.table.id
+
+    const stock0 = (await req('GET', `/api/catalog/items/${itemId}`)).json.item.stockQuantity as number
+
+    const kitchen = await req('POST', '/api/pos-sales/kitchen', {
+      items: [
+        { catalogItemId: itemId, quantity: 2, course: 1 },
+        { catalogItemId: itemId, quantity: 1, course: 2 },
+      ],
+      tableId,
+    })
+    expect(kitchen.status).toBe(201)
+    expect(kitchen.json.posSale.status).toBe('kitchen')
+    expect(kitchen.json.posSale.total).toBe('75000.00')
+    const saleId = kitchen.json.posSale.id
+    // Stok belum bergerak sebelum dibayar.
+    expect((await req('GET', `/api/catalog/items/${itemId}`)).json.item.stockQuantity).toBe(stock0)
+
+    const prep = await req('GET', '/api/pos-sales/preparation')
+    expect(prep.status).toBe(200)
+    expect(prep.json.orders.some((o: any) => o.id === saleId)).toBe(true)
+
+    const badStage = await req('POST', `/api/pos-sales/${saleId}/preparation`, { stage: 'completed' })
+    expect(badStage.status).toBe(409)
+    const ready = await req('POST', `/api/pos-sales/${saleId}/preparation`, { stage: 'ready' })
+    expect(ready.status).toBe(200)
+    const fired = await req('POST', `/api/pos-sales/${saleId}/fire-course`)
+    expect(fired.status).toBe(200)
+    expect(fired.json.posSale.nextCourse).toBe(2)
+    expect((await req('POST', `/api/pos-sales/${saleId}/fire-course`)).status).toBe(409)
+
+    const detail = await req('GET', `/api/pos-sales/${saleId}`)
+    const course1Line = detail.json.lines.find((l: any) => l.course === 1)
+    const split = await req('POST', `/api/pos-sales/${saleId}/split`, {
+      splits: [{ lines: [{ lineId: course1Line.id, quantity: 1 }] }],
+    })
+    expect(split.status).toBe(201)
+    const subId = split.json.created[0].id
+    const afterSplit = await req('GET', `/api/pos-sales/${saleId}`)
+    expect(afterSplit.json.lines.find((l: any) => l.course === 1).quantity).toBe(1)
+
+    const paySub = await req('POST', `/api/pos-sales/${subId}/pay`, {
+      payments: [{ method: 'cash', amount: '30000.00' }],
+      tipAmount: '5000.00',
+    })
+    expect(paySub.status).toBe(200)
+    expect(paySub.json.posSale.status).toBe('posted')
+    expect(paySub.json.posSale.tipAmount).toBe('5000.00')
+    expect((await req('GET', `/api/catalog/items/${itemId}`)).json.item.stockQuantity).toBe(stock0 - 1)
+
+    const otherKitchen = await req('POST', '/api/pos-sales/kitchen', {
+      items: [{ catalogItemId: itemId, quantity: 1, course: 1 }],
+      tableId,
+    })
+    expect(otherKitchen.status).toBe(201)
+    const merged = await req('POST', `/api/pos-sales/${saleId}/merge`, { otherId: otherKitchen.json.posSale.id })
+    expect(merged.status).toBe(200)
+    const mergedDetail = await req('GET', `/api/pos-sales/${saleId}`)
+    expect(mergedDetail.json.lines.find((l: any) => l.course === 1).quantity).toBe(2)
+    const cancelled = await req('GET', `/api/pos-sales/${otherKitchen.json.posSale.id}`)
+    expect(cancelled.json.posSale.status).toBe('cancelled')
+
+    const transferred = await req('PATCH', `/api/pos-sales/${saleId}/table`, { tableId: table2Id })
+    expect(transferred.status).toBe(200)
+    expect(transferred.json.posSale.tableId).toBe(table2Id)
+
+    const booking = await req('POST', '/api/pos-sessions/bookings', {
+      tableId, name: 'Tamu Uji', phone: '0812000111', startsAt: '2026-12-20T18:00:00Z', guests: 4,
+    })
+    expect(booking.status).toBe(201)
+    const checkedIn = await req('PATCH', `/api/pos-sessions/bookings/${booking.json.booking.id}`, { status: 'checked_in' })
+    expect(checkedIn.json.booking.status).toBe('checked_in')
+
+    // Self-order publik: tanpa header auth sama sekali.
+    const menuRes = await app.request(`/api/public-pos/menu?tableId=${tableId}`)
+    expect(menuRes.status).toBe(200)
+    const menu = await menuRes.json()
+    expect(menu.items.some((i: any) => i.id === itemId)).toBe(true)
+    const orderRes = await app.request('/api/public-pos/orders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tableId, items: [{ catalogItemId: itemId, quantity: 1 }], customerName: 'Tamu QR' }),
+    })
+    expect(orderRes.status).toBe(201)
+    const prep2 = await req('GET', '/api/pos-sales/preparation')
+    expect(prep2.json.orders.length).toBeGreaterThanOrEqual(2)
+  }, 120000)
+
   it('isolasi tenant: sale tenant lain tidak terbaca dan tidak bisa direfund (404)', async () => {
     const read = await req('GET', `/api/pos-sales/${splitSaleId}`, undefined, otherTenantId)
     expect(read.status).toBe(404)
