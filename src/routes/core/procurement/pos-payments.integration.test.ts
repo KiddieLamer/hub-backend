@@ -536,6 +536,88 @@ describe.skipIf(!hasDb)('POS payments + discount + refund integration', () => {
     expect(clientDetail.json.lines[0].unitPrice).toBe('20000.00')
   }, 90000)
 
+  it('customer account + loyalty + giftcard: deposit, charge, settle, poin earn/redeem, saldo kartu terpotong', async () => {
+    const [client] = await db.insert(schema.clients).values({ tenantId, name: 'Pelanggan Akun Uji' }).returning()
+
+    const noClient = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      payments: [{ method: 'account', amount: '25000.00' }],
+    })
+    expect(noClient.status).toBe(400)
+
+    const deposit = await req('POST', '/api/pos-sales/customer-deposit', {
+      clientId: client.id, amount: '50000.00', method: 'cash',
+    })
+    expect(deposit.status).toBe(201)
+
+    let account = await req('GET', `/api/pos-sales/customer-account?clientId=${client.id}`)
+    expect(account.json).toMatchObject({ deposits: '50000.00', outstanding: '0.00', netPosition: '50000.00' })
+
+    const charged = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      payments: [{ method: 'account', amount: '25000.00' }],
+      clientId: client.id,
+    })
+    expect(charged.status).toBe(201)
+
+    account = await req('GET', `/api/pos-sales/customer-account?clientId=${client.id}`)
+    expect(account.json.outstanding).toBe('25000.00')
+    expect(account.json.netPosition).toBe('25000.00')
+    const chargeId = account.json.unsettledCharges[0].id
+
+    const settled = await req('POST', '/api/pos-sales/customer-settle', {
+      clientId: client.id, entryIds: [chargeId], payments: [{ method: 'cash', amount: '25000.00' }],
+    })
+    expect(settled.status).toBe(200)
+    account = await req('GET', `/api/pos-sales/customer-account?clientId=${client.id}`)
+    expect(account.json.outstanding).toBe('0.00')
+
+    const loyaltyCfg = await req('PATCH', '/api/pos-sessions/config', {
+      loyaltyEnabled: true, loyaltyEarnAmount: '10000.00', loyaltyPointValue: '100.00',
+    })
+    expect(loyaltyCfg.status).toBe(200)
+
+    const earnSale = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 2 }],
+      payments: [{ method: 'cash', amount: '50000.00' }],
+      clientId: client.id,
+    })
+    expect(earnSale.status).toBe(201)
+    expect(earnSale.json.posSale.loyaltyPointsEarned).toBe(5)
+
+    const redeemSale = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      payments: [{ method: 'cash', amount: '24800.00' }],
+      clientId: client.id,
+      loyaltyRedeemPoints: 2,
+    })
+    expect(redeemSale.status).toBe(201)
+    expect(redeemSale.json.posSale.total).toBe('24800.00')
+    expect(redeemSale.json.posSale.loyaltyRedeemedPoints).toBe(2)
+    // 5 - 2 redeemed + 2 earned (24800/10000) = 5
+    account = await req('GET', `/api/pos-sales/customer-account?clientId=${client.id}`)
+    expect(account.json.loyaltyPoints).toBe(5)
+
+    const card = await req('POST', '/api/pos-sessions/giftcards', { code: 'GC-UJI-1', balance: '50000.00' })
+    expect(card.status).toBe(201)
+    const gcSale = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      payments: [
+        { method: 'giftcard', amount: '20000.00', giftcardCode: 'GC-UJI-1' },
+        { method: 'cash', amount: '5000.00' },
+      ],
+    })
+    expect(gcSale.status).toBe(201)
+    const cards = await req('GET', '/api/pos-sessions/giftcards')
+    expect(cards.json.giftcards.find((g: any) => g.code === 'GC-UJI-1').balance).toBe('30000.00')
+
+    const overdraw = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      payments: [{ method: 'giftcard', amount: '99999.00', giftcardCode: 'GC-UJI-1' }],
+    })
+    expect(overdraw.status).toBe(400)
+  }, 120000)
+
   it('isolasi tenant: sale tenant lain tidak terbaca dan tidak bisa direfund (404)', async () => {
     const read = await req('GET', `/api/pos-sales/${splitSaleId}`, undefined, otherTenantId)
     expect(read.status).toBe(404)

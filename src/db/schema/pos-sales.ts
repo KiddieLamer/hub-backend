@@ -1,12 +1,12 @@
 import { pgTable, uuid, varchar, integer, decimal, timestamp, unique, jsonb } from 'drizzle-orm/pg-core'
 import { tenants } from './tenants'
-import { users } from './users'
 import { clients } from './clients'
+import { users } from './users'
 import { catalogItems } from './catalog-items'
 import { catalogLocations } from './catalog-locations'
 import { stockReservations } from './stock-reservations'
 import { stockMovements } from './stock-movements'
-import { posSessions, posTables, posStores } from './pos-sessions'
+import { posSessions, posTables, posStores, posGiftcards } from './pos-sessions'
 
 /**
  * P1-c/P2-c — ledger penjualan POS. Checkout menulis sale + lines +
@@ -78,7 +78,8 @@ export const posSalePayments = pgTable('pos_sale_payments', {
   id: uuid('id').defaultRandom().primaryKey(),
   tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
   posSaleId: uuid('pos_sale_id').references(() => posSales.id, { onDelete: 'cascade' }).notNull(),
-  method: varchar('method', { length: 30 }).notNull(), // cash | transfer | qris | card
+  method: varchar('method', { length: 30 }).notNull(), // cash | transfer | qris | card | account | giftcard
+  giftcardId: uuid('giftcard_id').references(() => posGiftcards.id, { onDelete: 'set null' }),
   amount: decimal('amount', { precision: 15, scale: 2 }).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 })
@@ -87,3 +88,38 @@ export type PosSaleLine = typeof posSaleLines.$inferSelect
 export type NewPosSaleLine = typeof posSaleLines.$inferInsert
 export type PosSalePayment = typeof posSalePayments.$inferSelect
 export type NewPosSalePayment = typeof posSalePayments.$inferInsert
+
+/**
+ * Buku akun pelanggan (ala Odoo Customer Account): deposit =
+ * kredit pelanggan, charge = utang dari penjualan via akun,
+ * settle memakai pembayaran pelunasan (settled_amount di charge).
+ */
+export const customerAccountEntries = pgTable('customer_account_entries', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  clientId: uuid('client_id').references(() => clients.id, { onDelete: 'cascade' }).notNull(),
+  kind: varchar('kind', { length: 20 }).notNull(), // deposit | charge | settle
+  amount: decimal('amount', { precision: 15, scale: 2 }).notNull(),
+  settledAmount: decimal('settled_amount', { precision: 15, scale: 2 }).default('0.00').notNull(),
+  saleId: uuid('sale_id').references(() => posSales.id, { onDelete: 'set null' }),
+  note: varchar('note', { length: 255 }),
+  createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+})
+
+export type CustomerAccountEntry = typeof customerAccountEntries.$inferSelect
+export type NewCustomerAccountEntry = typeof customerAccountEntries.$inferInsert
+
+/** Poin loyalitas: earn positif, redeem negatif. */
+export const loyaltyEntries = pgTable('loyalty_entries', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  clientId: uuid('client_id').references(() => clients.id, { onDelete: 'cascade' }).notNull(),
+  kind: varchar('kind', { length: 20 }).notNull(), // earn | redeem
+  points: integer('points').notNull(),
+  saleId: uuid('sale_id').references(() => posSales.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+})
+
+export type LoyaltyEntry = typeof loyaltyEntries.$inferSelect
+export type NewLoyaltyEntry = typeof loyaltyEntries.$inferInsert

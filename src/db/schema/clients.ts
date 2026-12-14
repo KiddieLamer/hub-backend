@@ -1,4 +1,4 @@
-import { pgTable, uuid, varchar, text, integer, jsonb, timestamp } from 'drizzle-orm/pg-core'
+import { pgTable, uuid, varchar, text, integer, jsonb, timestamp, decimal } from 'drizzle-orm/pg-core'
 import { tenants } from './tenants'
 import { users } from './users'
 
@@ -35,6 +35,7 @@ export const clients = pgTable('clients', {
   // 4. Legalitas & Finansial
   taxId: varchar('tax_id', { length: 50 }),
   defaultPricelistId: uuid('default_pricelist_id'),
+  creditLimit: decimal('credit_limit', { precision: 15, scale: 2 }),
   address: text('address'),
   billingEmail: varchar('billing_email', { length: 255 }),
 

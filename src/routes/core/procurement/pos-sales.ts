@@ -8,7 +8,7 @@ import { tenantMiddleware, type TenantVariables } from '../../../middleware/tena
 import { validate, getValidated } from '../../../middleware/validate'
 import { platformScopeGuard } from '../../../lib/platform-scope'
 import { applyStockMovement, consumeReservation, StockError } from '../../../lib/stock'
-import { stockReservations, posSales, posSaleLines, posSalePayments, posSessions, clients, catalogItems, invoices, invoiceItems, posConfigs, posTables, posStores, posPricelists, posPricelistItems, financeTaxCodes, tenants, users, stockLots } from '../../../db/schema'
+import { stockReservations, posSales, posSaleLines, posSalePayments, posSessions, clients, catalogItems, invoices, invoiceItems, posConfigs, posTables, posStores, posPricelists, posPricelistItems, financeTaxCodes, tenants, users, stockLots, customerAccountEntries, loyaltyEntries, posGiftcards } from '../../../db/schema'
 import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { postJournalEntry, ensureDefaultAccounts, JournalPostingError } from '../../../lib/journal'
 import { fromCents, toCents, lineAmountCents, divRoundHalfUp } from '../../../lib/money'
@@ -27,7 +27,7 @@ posSalesRouter.use('*', tenantMiddleware)
 posSalesRouter.use('*', platformScopeGuard('/api/pos-sales', (c) => c.json({ posSales: [], total: 0 })))
 posSalesRouter.use('*', requireModuleAccess('procurement:read', 'procurement:write'))
 
-const paymentMethods = ['cash', 'transfer', 'qris', 'card'] as const
+const paymentMethods = ['cash', 'transfer', 'qris', 'card', 'account', 'giftcard'] as const
 type PaymentMethod = (typeof paymentMethods)[number]
 
 const checkoutSchema = z.object({
@@ -49,7 +49,9 @@ const checkoutSchema = z.object({
   payments: z.array(z.object({
     method: z.enum(paymentMethods),
     amount: z.string().regex(/^\d+(\.\d{1,2})?$/),
+    giftcardCode: z.string().max(50).optional(),
   })).min(1).max(8).optional(),
+  loyaltyRedeemPoints: z.number().int().min(0).max(1000000).optional(),
   clientId: z.string().uuid().nullable().optional(),
   sessionId: z.string().uuid().nullable().optional(),
 })
@@ -130,6 +132,74 @@ async function consumeFifoLots(tx: Tx, tenantId: string, itemId: string, qty: nu
     remain -= take
   }
   return allocs
+}
+
+type PaymentJournalLine = { accountId?: string; accountType?: 'cash' | 'receivable' | 'payable'; debitCents?: bigint; creditCents?: bigint; description: string }
+
+function paymentDebitLine(method: string, amountCents: bigint, description: string, bankAccountId: string | null): PaymentJournalLine {
+  if (method === 'cash') return { accountType: 'cash', debitCents: amountCents, description }
+  if (method === 'account') return { accountType: 'receivable', debitCents: amountCents, description }
+  if (method === 'giftcard') return { accountType: 'payable', debitCents: amountCents, description }
+  return { accountId: bankAccountId as string, debitCents: amountCents, description }
+}
+
+function paymentCreditLine(method: string, amountCents: bigint, description: string, bankAccountId: string | null): PaymentJournalLine {
+  if (method === 'cash') return { accountType: 'cash', creditCents: amountCents, description }
+  if (method === 'account') return { accountType: 'receivable', creditCents: amountCents, description }
+  if (method === 'giftcard') return { accountType: 'payable', creditCents: amountCents, description }
+  return { accountId: bankAccountId as string, creditCents: amountCents, description }
+}
+
+async function resolveGiftcardForUpdate(tx: Tx, tenantId: string, code: string) {
+  const rows = await tx.execute(sql`
+    select id, balance, is_active from pos_giftcards
+    where tenant_id = ${tenantId} and code = ${code}
+    for update
+  `)
+  const card = (rows as unknown as Array<Record<string, unknown>>)[0] as { id: string; balance: string; is_active: boolean } | undefined
+  if (!card || !card.is_active) throw new StockError(404, 'Kartu hadiah tidak ditemukan atau nonaktif')
+  return card
+}
+
+async function accountOutstandingCents(tx: Tx, tenantId: string, clientId: string): Promise<bigint> {
+  const rows = await tx.execute(sql`
+    select coalesce(sum(amount - settled_amount), 0) as outstanding
+    from customer_account_entries
+    where tenant_id = ${tenantId} and client_id = ${clientId} and kind = 'charge'
+  `)
+  return toCents(String((rows as unknown as Array<Record<string, unknown>>)[0]?.outstanding ?? '0.00'))
+}
+
+async function loyaltyBalancePoints(tx: Tx, tenantId: string, clientId: string): Promise<number> {
+  const rows = await tx.execute(sql`
+    select coalesce(sum(points), 0) as pts from loyalty_entries
+    where tenant_id = ${tenantId} and client_id = ${clientId}
+  `)
+  return Number((rows as unknown as Array<Record<string, unknown>>)[0]?.pts ?? 0)
+}
+
+/** Terapkan kredit ke akun pelanggan: lunasi charge terlama, sisa jadi deposit. */
+async function applyAccountCredit(tx: Tx, tenantId: string, clientId: string, amountCents: bigint, saleId: string | null, userId: string, note: string) {
+  let remaining = amountCents
+  const charges = await tx.select().from(customerAccountEntries)
+    .where(and(eq(customerAccountEntries.tenantId, tenantId), eq(customerAccountEntries.clientId, clientId), eq(customerAccountEntries.kind, 'charge')))
+    .orderBy(asc(customerAccountEntries.createdAt))
+  for (const ch of charges) {
+    if (remaining <= 0n) break
+    const outstanding = toCents(ch.amount) - toCents(ch.settledAmount)
+    if (outstanding <= 0n) continue
+    const applied = outstanding < remaining ? outstanding : remaining
+    await tx.update(customerAccountEntries)
+      .set({ settledAmount: fromCents(toCents(ch.settledAmount) + applied) })
+      .where(eq(customerAccountEntries.id, ch.id))
+    remaining -= applied
+  }
+  if (remaining > 0n) {
+    await tx.insert(customerAccountEntries).values({
+      tenantId, clientId, kind: 'deposit', amount: fromCents(remaining), settledAmount: '0.00',
+      saleId, note, createdBy: userId,
+    })
+  }
 }
 
 async function resolveCogsAccountId(tx: Tx, tenantId: string): Promise<string> {
@@ -213,6 +283,11 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
       const orderDiscountPct = body.orderDiscountPct ?? 0
       if (orderDiscountPct > 0 && !posCfg.globalDiscountEnabled) {
         throw new StockError(400, 'Diskon global tidak aktif di pengaturan POS')
+      }
+      const redeemPoints = body.loyaltyRedeemPoints ?? 0
+      if (redeemPoints > 0) {
+        if (!posCfg.loyaltyEnabled) throw new StockError(400, 'Program loyalitas tidak aktif di pengaturan POS')
+        if (!body.clientId) throw new StockError(400, 'Penukaran poin loyalitas membutuhkan pelanggan')
       }
       let resolvedPricelistId: string | null = body.pricelistId ?? null
       if (!resolvedPricelistId && body.clientId) {
@@ -373,7 +448,16 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
       const orderDiscountCents = orderDiscountPct > 0
         ? divRoundHalfUp(revenueCents * BigInt(orderDiscountPct), 100n)
         : 0n
-      const taxableCents = revenueCents - orderDiscountCents
+      let redeemDiscountCents = 0n
+      if (redeemPoints > 0 && body.clientId) {
+        const balance = await loyaltyBalancePoints(tx, tenant.tenantId, body.clientId)
+        if (redeemPoints > balance) throw new StockError(400, `Poin loyalitas tidak mencukupi (saldo ${balance})`)
+        redeemDiscountCents = BigInt(redeemPoints) * toCents(String(posCfg.loyaltyPointValue))
+        if (redeemDiscountCents > revenueCents - orderDiscountCents) {
+          throw new StockError(400, 'Nilai penukaran poin melebihi total belanja')
+        }
+      }
+      const taxableCents = revenueCents - orderDiscountCents - redeemDiscountCents
 
       // PPN POS (opsional per tenant): pajak dihitung dari neto sesudah
       // semua diskon; hanya bila config.taxEnabled. Tarif efektif:
@@ -405,12 +489,43 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
       if (paymentsTotal !== grandCents) {
         throw new StockError(400, `Jumlah pembayaran (${fromCents(paymentsTotal)}) harus sama dengan total (${fromCents(grandCents)})`)
       }
+      const giftcardCodeByIndex = new Map<number, string>()
+      ;(body.payments ?? []).forEach((pay, i) => { if (pay.method === 'giftcard' && pay.giftcardCode) giftcardCodeByIndex.set(i, pay.giftcardCode) })
+      const accountPaymentCents = paymentRows.filter((pay) => pay.method === 'account').reduce((a, pay) => a + pay.amountCents, 0n)
+      if (accountPaymentCents > 0n && !body.clientId) {
+        throw new StockError(400, 'Pembayaran akun pelanggan membutuhkan pelanggan terpilih')
+      }
+      let paymentIndex = 0
       for (const pay of paymentRows) {
+        let giftcardIdRow: string | null = null
+        if (pay.method === 'giftcard') {
+          const code = giftcardCodeByIndex.get(paymentIndex)
+          if (!code) throw new StockError(400, 'Kode kartu hadiah wajib diisi untuk pembayaran giftcard')
+          const card = await resolveGiftcardForUpdate(tx, tenant.tenantId, code)
+          if (toCents(card.balance) < pay.amountCents) throw new StockError(400, 'Saldo kartu hadiah tidak mencukupi')
+          await tx.update(posGiftcards)
+            .set({ balance: fromCents(toCents(card.balance) - pay.amountCents), updatedAt: new Date() })
+            .where(eq(posGiftcards.id, card.id))
+          giftcardIdRow = card.id
+        }
         await tx.insert(posSalePayments).values({
           tenantId: tenant.tenantId,
           posSaleId: sale.id,
           method: pay.method,
           amount: fromCents(pay.amountCents),
+          giftcardId: giftcardIdRow,
+        })
+        paymentIndex++
+      }
+      if (accountPaymentCents > 0n && body.clientId) {
+        await tx.insert(customerAccountEntries).values({
+          tenantId: tenant.tenantId, clientId: body.clientId, kind: 'charge',
+          amount: fromCents(accountPaymentCents), settledAmount: '0.00', saleId: sale.id, createdBy: authUser.id,
+        })
+      }
+      if (redeemPoints > 0 && body.clientId) {
+        await tx.insert(loyaltyEntries).values({
+          tenantId: tenant.tenantId, clientId: body.clientId, kind: 'redeem', points: -redeemPoints, saleId: sale.id,
         })
       }
 
@@ -420,7 +535,7 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
       // atau diskon 100%) tidak memposting jurnal.
       if (grandCents > 0n) {
         const cogsAccountId = cogsCents > 0n ? await resolveCogsAccountId(tx, tenant.tenantId) : null
-        const bankAccountId = paymentRows.some((pay) => pay.method !== 'cash')
+        const bankAccountId = paymentRows.some((pay) => pay.method !== 'cash' && pay.method !== 'account' && pay.method !== 'giftcard')
           ? await resolveAccountIdByCode(tx, tenant.tenantId, '1001')
           : null
         await postJournalEntry(tx, tenant.tenantId, authUser.id, {
@@ -430,9 +545,7 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
           sourceNumber: saleNumber,
           memo: `Penjualan POS ${saleNumber}`,
           lines: [
-            ...paymentRows.filter((pay) => pay.amountCents > 0n).map((pay) => pay.method === 'cash'
-              ? { accountType: 'cash' as const, debitCents: pay.amountCents, description: `POS ${saleNumber} · tunai` }
-              : { accountId: bankAccountId as string, debitCents: pay.amountCents, description: `POS ${saleNumber} · ${pay.method}` }),
+            ...paymentRows.filter((pay) => pay.amountCents > 0n).map((pay) => paymentDebitLine(pay.method, pay.amountCents, `POS ${saleNumber} · ${pay.method === 'cash' ? 'tunai' : pay.method}`, bankAccountId)),
             ...(taxableCents > 0n ? [{ accountType: 'revenue' as const, creditCents: taxableCents, description: `POS ${saleNumber}` }] : []),
             ...(taxCents > 0n ? [{ accountType: 'tax_payable' as const, creditCents: taxCents, description: `PPN POS ${saleNumber}` }] : []),
             ...(cogsCents > 0n
@@ -445,6 +558,19 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
         })
       }
 
+      let loyaltyEarned = 0
+      if (posCfg.loyaltyEnabled && body.clientId) {
+        const earnUnitCents = toCents(String(posCfg.loyaltyEarnAmount))
+        if (earnUnitCents > 0n) {
+          loyaltyEarned = Number(taxableCents / earnUnitCents)
+          if (loyaltyEarned > 0) {
+            await tx.insert(loyaltyEntries).values({
+              tenantId: tenant.tenantId, clientId: body.clientId, kind: 'earn', points: loyaltyEarned, saleId: sale.id,
+            })
+          }
+        }
+      }
+
       return {
         posSale: {
           id: sale.id, saleNumber, total: fromCents(grandCents), subtotal: fromCents(revenueCents),
@@ -453,6 +579,9 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
           storeId: posCfg.storeId ?? sessionStoreId,
           paymentMethod: headerMethod, note: body.note ?? '',
           payments: paymentRows.map((pay) => ({ method: pay.method, amount: fromCents(pay.amountCents) })),
+          loyaltyPointsEarned: loyaltyEarned,
+          loyaltyRedeemedPoints: redeemPoints,
+          redeemDiscountAmount: fromCents(redeemDiscountCents),
         },
         movements,
         totalItems: movements.reduce((s, m) => s + m.quantity, 0),
@@ -559,6 +688,167 @@ posSalesRouter.get('/report', async (c) => {
   })
 })
 
+const customerAccountQuerySchema = z.object({ clientId: z.string().uuid() })
+
+async function loadClientOr404(tx: Tx, tenantId: string, clientId: string) {
+  const [client] = await tx.select().from(clients)
+    .where(and(eq(clients.id, clientId), eq(clients.tenantId, tenantId), isNull(clients.deletedAt))).limit(1)
+  if (!client) throw new StockError(404, 'Client not found in this tenant')
+  return client
+}
+
+posSalesRouter.get('/customer-account', validate(customerAccountQuerySchema, 'query'), async (c) => {
+  const tenant = c.get('tenant')
+  const { clientId } = getValidated<typeof customerAccountQuerySchema>(c, 'query')!
+  try {
+    const data = await db.transaction(async (tx) => {
+      const client = await loadClientOr404(tx, tenant.tenantId, clientId)
+      const depositsRows = await tx.execute(sql`
+        select coalesce(sum(amount), 0) as total from customer_account_entries
+        where tenant_id = ${tenant.tenantId} and client_id = ${clientId} and kind = 'deposit'
+      `)
+      const depositsCents = toCents(String((depositsRows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
+      const outstandingCents = await accountOutstandingCents(tx, tenant.tenantId, clientId)
+      const charges = await tx.select().from(customerAccountEntries)
+        .where(and(eq(customerAccountEntries.tenantId, tenant.tenantId), eq(customerAccountEntries.clientId, clientId), eq(customerAccountEntries.kind, 'charge')))
+        .orderBy(asc(customerAccountEntries.createdAt))
+      const unsettled: Array<Record<string, unknown>> = []
+      for (const ch of charges) {
+        const remaining = toCents(ch.amount) - toCents(ch.settledAmount)
+        if (remaining <= 0n) continue
+        let saleNumber: string | null = null
+        if (ch.saleId) {
+          const [saleRow] = await tx.select({ saleNumber: posSales.saleNumber }).from(posSales).where(eq(posSales.id, ch.saleId)).limit(1)
+          saleNumber = saleRow?.saleNumber ?? null
+        }
+        unsettled.push({ id: ch.id, amount: String(ch.amount), settledAmount: String(ch.settledAmount), remaining: fromCents(remaining), saleId: ch.saleId, saleNumber, createdAt: ch.createdAt })
+      }
+      const points = await loyaltyBalancePoints(tx, tenant.tenantId, clientId)
+      return {
+        clientId,
+        deposits: fromCents(depositsCents),
+        outstanding: fromCents(outstandingCents),
+        netPosition: fromCents(depositsCents - outstandingCents),
+        creditLimit: client.creditLimit != null ? String(client.creditLimit) : null,
+        loyaltyPoints: points,
+        unsettledCharges: unsettled,
+      }
+    })
+    return c.json(data)
+  } catch (err) {
+    if (err instanceof StockError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
+})
+
+const customerDepositSchema = z.object({
+  clientId: z.string().uuid(),
+  amount: z.string().regex(/^\d+(\.\d{1,2})?$/),
+  method: z.enum(['cash', 'transfer', 'qris', 'card']),
+  note: z.string().max(255).optional(),
+})
+
+posSalesRouter.post('/customer-deposit', validate(customerDepositSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof customerDepositSchema>(c, 'json')!
+  try {
+    const result = await db.transaction(async (tx) => {
+      await loadClientOr404(tx, tenant.tenantId, body.clientId)
+      const amountCents = toCents(body.amount)
+      if (amountCents <= 0n) throw new StockError(400, 'Nominal deposit harus lebih besar dari 0')
+      const [entry] = await tx.insert(customerAccountEntries).values({
+        tenantId: tenant.tenantId, clientId: body.clientId, kind: 'deposit',
+        amount: fromCents(amountCents), settledAmount: '0.00', note: body.note ?? null, createdBy: authUser.id,
+      }).returning()
+      const bankAccountId = body.method !== 'cash' ? await resolveAccountIdByCode(tx, tenant.tenantId, '1001') : null
+      await postJournalEntry(tx, tenant.tenantId, authUser.id, {
+        entryDate: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date()),
+        sourceType: 'pos_customer_deposit',
+        sourceId: entry.id,
+        memo: `Deposit akun pelanggan — ${body.note ?? 'deposit POS'}`,
+        lines: [
+          paymentDebitLine(body.method, amountCents, 'Deposit pelanggan', bankAccountId),
+          { accountType: 'payable' as const, creditCents: amountCents, description: 'Deposit pelanggan (titipan)' },
+        ],
+      })
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_customer.deposit', module: 'procurement', recordId: entry.id,
+        newValues: { clientId: body.clientId, amount: body.amount, method: body.method },
+      }, auditMeta(c))
+      return { entry }
+    })
+    return c.json(result, 201)
+  } catch (err) {
+    if (err instanceof StockError) return c.json({ error: err.message }, err.status)
+    if (err instanceof JournalPostingError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
+})
+
+const customerSettleSchema = z.object({
+  clientId: z.string().uuid(),
+  entryIds: z.array(z.string().uuid()).min(1).max(100),
+  payments: z.array(z.object({
+    method: z.enum(['cash', 'transfer', 'qris', 'card']),
+    amount: z.string().regex(/^\d+(\.\d{1,2})?$/),
+  })).min(1).max(8),
+})
+
+posSalesRouter.post('/customer-settle', validate(customerSettleSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof customerSettleSchema>(c, 'json')!
+  try {
+    const result = await db.transaction(async (tx) => {
+      await loadClientOr404(tx, tenant.tenantId, body.clientId)
+      const rows = await tx.execute(sql`
+        select id, amount, settled_amount from customer_account_entries
+        where tenant_id = ${tenant.tenantId} and client_id = ${body.clientId} and kind = 'charge'
+          and id in ${body.entryIds}
+        for update
+      `)
+      const found = rows as unknown as Array<{ id: string; amount: string; settled_amount: string }>
+      if (found.length !== new Set(body.entryIds).size) throw new StockError(404, 'Tagihan tidak ditemukan untuk pelanggan ini')
+      const remainingById = new Map(found.map((r) => [r.id, toCents(r.amount) - toCents(r.settled_amount)]))
+      const totalRemaining = body.entryIds.reduce((a, id) => a + (remainingById.get(id) ?? 0n), 0n)
+      const paymentsAlloc: RefundAlloc[] = body.payments.map((pay) => ({ method: pay.method as string, amountCents: toCents(pay.amount) }))
+      const paySum = paymentsAlloc.reduce((a, pay) => a + pay.amountCents, 0n)
+      if (paySum !== totalRemaining) {
+        throw new StockError(400, `Jumlah pembayaran pelunasan (${fromCents(paySum)}) harus sama dengan sisa tagihan (${fromCents(totalRemaining)})`)
+      }
+      for (const id of body.entryIds) {
+        const row = found.find((r) => r.id === id)!
+        await tx.update(customerAccountEntries)
+          .set({ settledAmount: String(row.amount) })
+          .where(eq(customerAccountEntries.id, id))
+      }
+      const bankAccountId = paymentsAlloc.some((pay) => pay.method !== 'cash') ? await resolveAccountIdByCode(tx, tenant.tenantId, '1001') : null
+      const { randomUUID } = await import('node:crypto')
+      await postJournalEntry(tx, tenant.tenantId, authUser.id, {
+        entryDate: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date()),
+        sourceType: 'pos_customer_settle',
+        sourceId: randomUUID(),
+        memo: `Pelunasan akun pelanggan (${body.entryIds.length} tagihan)`,
+        lines: [
+          ...paymentsAlloc.filter((pay) => pay.amountCents > 0n).map((pay) => paymentDebitLine(pay.method, pay.amountCents, 'Pelunasan pelanggan', bankAccountId)),
+          { accountType: 'receivable' as const, creditCents: totalRemaining, description: 'Pelunasan piutang pelanggan' },
+        ],
+      })
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_customer.settle', module: 'procurement', recordId: body.clientId,
+        newValues: { entryIds: body.entryIds, amount: fromCents(totalRemaining) },
+      }, auditMeta(c))
+      return { settled: fromCents(totalRemaining), entryIds: body.entryIds }
+    })
+    return c.json(result)
+  } catch (err) {
+    if (err instanceof StockError) return c.json({ error: err.message }, err.status)
+    if (err instanceof JournalPostingError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
+})
+
 posSalesRouter.get('/:id', async (c) => {
   const tenant = c.get('tenant')
   const { id } = c.req.param()
@@ -579,8 +869,9 @@ posSalesRouter.get('/:id', async (c) => {
 })
 
 const refundPaymentsSchema = z.array(z.object({
-  method: z.enum(['cash', 'transfer', 'qris', 'card']),
+  method: z.enum(paymentMethods),
   amount: z.string().regex(/^\d+(\.\d{1,2})?$/),
+  giftcardCode: z.string().max(50).optional(),
 })).min(1).max(8)
 
 const refundLinesSchema = z.object({
@@ -597,7 +888,7 @@ const fullRefundSchema = z.object({ reason: z.string().max(500).optional() })
 
 type RefundSaleRow = {
   id: string; sale_number: string; status: string; total: string; payment_method: string
-  tax_amount: string; refunded_amount: string; refunded_tax_amount: string; order_discount_amount: string
+  tax_amount: string; refunded_amount: string; refunded_tax_amount: string; order_discount_amount: string; client_id: string | null
 }
 
 /** Neto efektif satu baris sesudah alokasi diskon global prorata. */
@@ -606,7 +897,7 @@ function effectiveLineNetCents(line: typeof posSaleLines.$inferSelect, orderDisc
   if (orderDiscountCents <= 0n || revenueBeforeOrderDiscCents <= 0n) return raw
   return raw - divRoundHalfUp(orderDiscountCents * raw, revenueBeforeOrderDiscCents)
 }
-type RefundAlloc = { method: string; amountCents: bigint }
+type RefundAlloc = { method: string; amountCents: bigint; giftcardId?: string | null }
 
 /**
  * Eksekusi refund (penuh atau parsial per baris): stok kembali
@@ -695,7 +986,7 @@ async function executeRefund(
 
   if (grandRefundCents > 0n) {
     const cogsAccountId = cogsReversedCents > 0n ? await resolveCogsAccountId(tx, tenantId) : null
-    const hasNonCash = paymentsAlloc.some((pay) => pay.method !== 'cash')
+    const hasNonCash = paymentsAlloc.some((pay) => pay.method !== 'cash' && pay.method !== 'account' && pay.method !== 'giftcard')
     const bankAccountId = hasNonCash ? await resolveAccountIdByCode(tx, tenantId, '1001') : null
     await postJournalEntry(tx, tenantId, authUserId, {
       entryDate: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date()),
@@ -706,9 +997,7 @@ async function executeRefund(
       lines: [
         ...(incrementalNet > 0n ? [{ accountType: 'revenue' as const, debitCents: incrementalNet, description: `Refund POS ${sale.sale_number}` }] : []),
         ...(taxRefundCents > 0n ? [{ accountType: 'tax_payable' as const, debitCents: taxRefundCents, description: `Refund PPN POS ${sale.sale_number}` }] : []),
-        ...paymentsAlloc.filter((pay) => pay.amountCents > 0n).map((pay) => pay.method === 'cash'
-          ? { accountType: 'cash' as const, creditCents: pay.amountCents, description: `Refund POS ${sale.sale_number} · tunai` }
-          : { accountId: bankAccountId as string, creditCents: pay.amountCents, description: `Refund POS ${sale.sale_number} · ${pay.method}` }),
+        ...paymentsAlloc.filter((pay) => pay.amountCents > 0n).map((pay) => paymentCreditLine(pay.method, pay.amountCents, `Refund POS ${sale.sale_number} · ${pay.method === 'cash' ? 'tunai' : pay.method}`, bankAccountId)),
         ...(cogsReversedCents > 0n
           ? [
               { accountType: 'inventory' as const, debitCents: cogsReversedCents, description: `Refund HPP POS ${sale.sale_number}` },
@@ -719,6 +1008,17 @@ async function executeRefund(
     })
   }
 
+  // Efek samping metode khusus: giftcard dipulihkan, akun melunasi utang.
+  for (const alloc of paymentsAlloc) {
+    if (alloc.amountCents <= 0n) continue
+    if (alloc.method === 'giftcard' && alloc.giftcardId) {
+      await tx.execute(sql`update pos_giftcards set balance = balance + ${fromCents(alloc.amountCents)}::numeric, updated_at = now() where id = ${alloc.giftcardId} and tenant_id = ${tenantId}`)
+    }
+    if (alloc.method === 'account' && sale.client_id) {
+      await applyAccountCredit(tx, tenantId, sale.client_id, alloc.amountCents, sale.id, authUserId, `Refund POS ${sale.sale_number}`)
+    }
+  }
+
   // Catat pembayaran refund sebagai baris negatif (closing kas ikut).
   for (const alloc of paymentsAlloc) {
     if (alloc.amountCents <= 0n) continue
@@ -727,6 +1027,7 @@ async function executeRefund(
       posSaleId: sale.id,
       method: alloc.method,
       amount: fromCents(-alloc.amountCents),
+      giftcardId: alloc.giftcardId ?? null,
     })
   }
 
@@ -767,7 +1068,7 @@ async function executeRefund(
 
 async function loadRefundSale(tx: Tx, tenantId: string, id: string): Promise<RefundSaleRow> {
   const rows = await tx.execute(sql`
-    select id, sale_number, status, total, payment_method, tax_amount, refunded_amount, refunded_tax_amount, order_discount_amount from pos_sales
+    select id, sale_number, status, total, payment_method, tax_amount, refunded_amount, refunded_tax_amount, order_discount_amount, client_id from pos_sales
     where id = ${id} and tenant_id = ${tenantId}
     for update
   `)
@@ -789,7 +1090,7 @@ function proratePayments(originals: RefundAlloc[], grandCents: bigint, saleTotal
       ? grandCents - allocated
       : divRoundHalfUp(orig.amountCents * grandCents, saleTotalCents)
     allocated += amountCents
-    return { method: orig.method, amountCents }
+    return { method: orig.method, amountCents, giftcardId: orig.giftcardId ?? null }
   }).filter((a) => a.amountCents > 0n)
 }
 
@@ -797,7 +1098,7 @@ async function originalPayments(tx: Tx, tenantId: string, sale: RefundSaleRow): 
   const payments = await tx.select().from(posSalePayments)
     .where(and(eq(posSalePayments.posSaleId, sale.id), eq(posSalePayments.tenantId, tenantId)))
   const positives = payments.filter((pay) => toCents(pay.amount) > 0n)
-  if (positives.length > 0) return positives.map((pay) => ({ method: pay.method, amountCents: toCents(pay.amount) }))
+  if (positives.length > 0) return positives.map((pay) => ({ method: pay.method, amountCents: toCents(pay.amount), giftcardId: pay.giftcardId ?? null }))
   return [{ method: sale.payment_method as string, amountCents: toCents(sale.total) }]
 }
 
@@ -902,7 +1203,16 @@ posSalesRouter.post('/:id/refund-lines', validate(refundLinesSchema, 'json'), as
 
       let paymentsAlloc: RefundAlloc[]
       if (body.payments) {
-        paymentsAlloc = body.payments.map((pay) => ({ method: pay.method as string, amountCents: toCents(pay.amount) }))
+        paymentsAlloc = []
+        for (const pay of body.payments) {
+          let giftcardId: string | null = null
+          if (pay.method === 'giftcard') {
+            if (!pay.giftcardCode) throw new StockError(400, 'Kode kartu hadiah wajib diisi untuk refund giftcard')
+            const card = await resolveGiftcardForUpdate(tx, tenant.tenantId, pay.giftcardCode)
+            giftcardId = card.id
+          }
+          paymentsAlloc.push({ method: pay.method as string, amountCents: toCents(pay.amount), giftcardId })
+        }
         const sum = paymentsAlloc.reduce((a, pay) => a + pay.amountCents, 0n)
         if (sum !== grandRefund) {
           throw new StockError(400, `Jumlah pembayaran refund (${fromCents(sum)}) harus sama dengan total refund (${fromCents(grandRefund)})`)

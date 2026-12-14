@@ -33,6 +33,9 @@ export const posConfigs = pgTable('pos_configs', {
   businessType: varchar('business_type', { length: 20 }).default('retail').notNull(),
   enableFloorPlan: boolean('enable_floor_plan').default(false).notNull(),
   globalDiscountEnabled: boolean('global_discount_enabled').default(false).notNull(),
+  loyaltyEnabled: boolean('loyalty_enabled').default(false).notNull(),
+  loyaltyEarnAmount: decimal('loyalty_earn_amount', { precision: 15, scale: 2 }).default('10000.00').notNull(),
+  loyaltyPointValue: decimal('loyalty_point_value', { precision: 15, scale: 2 }).default('100.00').notNull(),
   differenceAccountId: uuid('difference_account_id').references(() => accounts.id, { onDelete: 'set null' }),
   storeId: uuid('store_id').references(() => posStores.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -130,3 +133,18 @@ export const posPricelistItems = pgTable('pos_pricelist_items', {
 
 export type PosPricelistItem = typeof posPricelistItems.$inferSelect
 export type NewPosPricelistItem = typeof posPricelistItems.$inferInsert
+
+export const posGiftcards = pgTable('pos_giftcards', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  code: varchar('code', { length: 50 }).notNull(),
+  balance: decimal('balance', { precision: 15, scale: 2 }).default('0.00').notNull(),
+  isActive: boolean('is_active').default(true).notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+}, (table) => [
+  unique('pos_giftcards_tenant_code_uq').on(table.tenantId, table.code),
+])
+
+export type PosGiftcard = typeof posGiftcards.$inferSelect
+export type NewPosGiftcard = typeof posGiftcards.$inferInsert

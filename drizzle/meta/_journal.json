@@ -470,6 +470,13 @@
       "when": 1797273979361,
       "tag": "0066_v1_pos_pricelist_global_discount",
       "breakpoints": true
+    },
+    {
+      "idx": 67,
+      "version": "7",
+      "when": 1797274644193,
+      "tag": "0067_v1_pos_customer_account_loyalty_giftcard",
+      "breakpoints": true
     }
   ]
 }

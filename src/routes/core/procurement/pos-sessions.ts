@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { eq, and, desc, sql } from 'drizzle-orm'
 import { db } from '../../../db'
-import { posSessions, posConfigs, posSales, posCashMovements, posTables, posStores, posPricelists, posPricelistItems, financeTaxCodes, tenants, catalogItems } from '../../../db/schema'
+import { posSessions, posConfigs, posSales, posCashMovements, posTables, posStores, posPricelists, posPricelistItems, posGiftcards, financeTaxCodes, tenants, catalogItems } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
@@ -355,10 +355,66 @@ posSessionsRouter.put('/pricelists/:id/items', validate(pricelistItemsSchema, 'j
   }
 })
 
+// ── Kartu hadiah (gift card) ──
+const posGiftcardSchema = z.object({
+  code: z.string().min(1).max(50).optional(),
+  balance: z.string().regex(/^\d+(\.\d{1,2})?$/),
+})
+
+posSessionsRouter.get('/giftcards', async (c) => {
+  const tenant = c.get('tenant')
+  const rows = await db.select().from(posGiftcards)
+    .where(and(eq(posGiftcards.tenantId, tenant.tenantId), eq(posGiftcards.isActive, true)))
+    .orderBy(desc(posGiftcards.createdAt))
+  return c.json({ giftcards: rows, total: rows.length })
+})
+
+posSessionsRouter.post('/giftcards', validate(posGiftcardSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof posGiftcardSchema>(c, 'json')!
+  const { randomUUID } = await import('node:crypto')
+  const code = body.code?.trim() || `GC-${randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()}`
+  try {
+    const saved = await db.transaction(async (tx) => {
+      const [row] = await tx.insert(posGiftcards).values({
+        tenantId: tenant.tenantId, code, balance: body.balance,
+      }).returning()
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_giftcard.create', module: 'procurement', recordId: row.id,
+        newValues: { code: row.code, balance: row.balance },
+      }, auditMeta(c))
+      return row
+    })
+    return c.json({ giftcard: saved }, 201)
+  } catch (e) {
+    if ((e as { code?: string })?.code === '23505') return c.json({ error: 'Kode kartu hadiah sudah dipakai' }, 409)
+    throw e
+  }
+})
+
+posSessionsRouter.patch('/giftcards/:id', async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
+  const body = (await c.req.json().catch(() => ({}))) as { balance?: string; isActive?: boolean }
+  const [existing] = await db.select().from(posGiftcards)
+    .where(and(eq(posGiftcards.id, id), eq(posGiftcards.tenantId, tenant.tenantId))).limit(1)
+  if (!existing) return c.json({ error: 'Giftcard not found' }, 404)
+  const [updated] = await db.update(posGiftcards).set({
+    ...(body.balance !== undefined ? { balance: String(body.balance) } : {}),
+    ...(body.isActive !== undefined ? { isActive: Boolean(body.isActive) } : {}),
+    updatedAt: new Date(),
+  }).where(eq(posGiftcards.id, id)).returning()
+  return c.json({ giftcard: updated })
+})
+
 // ── Pengaturan POS per-tenant (PPN opsional, jenis usaha, floor plan) ──
 const posConfigSchema = z.object({
   storeId: z.string().uuid().nullable().optional(),
   globalDiscountEnabled: z.boolean().optional(),
+  loyaltyEnabled: z.boolean().optional(),
+  loyaltyEarnAmount: z.string().regex(/^\d+(\.\d{1,2})?$/).optional(),
+  loyaltyPointValue: z.string().regex(/^\d+(\.\d{1,2})?$/).optional(),
   taxEnabled: z.boolean().optional(),
   taxRate: z.string().regex(/^\d{1,3}(\.\d{1,2})?$/).nullable().optional(),
   businessType: z.enum(['retail', 'restaurant']).optional(),
@@ -390,6 +446,9 @@ posSessionsRouter.patch('/config', validate(posConfigSchema, 'json'), async (c) 
         ...(body.storeId !== undefined ? { storeId: body.storeId } : {}),
         ...(body.taxEnabled !== undefined ? { taxEnabled: body.taxEnabled } : {}),
         ...(body.globalDiscountEnabled !== undefined ? { globalDiscountEnabled: body.globalDiscountEnabled } : {}),
+        ...(body.loyaltyEnabled !== undefined ? { loyaltyEnabled: body.loyaltyEnabled } : {}),
+        ...(body.loyaltyEarnAmount !== undefined ? { loyaltyEarnAmount: body.loyaltyEarnAmount } : {}),
+        ...(body.loyaltyPointValue !== undefined ? { loyaltyPointValue: body.loyaltyPointValue } : {}),
         ...(body.taxRate !== undefined ? { taxRate: body.taxRate } : {}),
         ...(body.businessType !== undefined ? { businessType: body.businessType } : {}),
         // Floor plan hanya untuk resto; retail selalu mematikannya.
