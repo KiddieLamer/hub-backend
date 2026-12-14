@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono'
 import { z } from 'zod'
 import { eq, and, desc, isNull, sql, SQL, count } from 'drizzle-orm'
 import { db } from '../../../db'
-import { payrollProfiles, payrolls, payrollItems, payrollWorkEntries, tenantMembers, users, hrContracts, attendances, leaveRequests, leaveTypes, overtimeRequests } from '../../../db/schema'
+import { payrollProfiles, payrolls, payrollItems, payrollWorkEntries, payrollAttachments, tenantMembers, users, hrContracts, attendances, leaveRequests, leaveTypes, overtimeRequests } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
@@ -431,10 +431,10 @@ payrollRouter.post('/generate', validate(generatePayrollSchema, 'json'), async (
         }
         const itemsToInsert: Array<typeof payrollItems.$inferInsert> = []
         if (allowanceCents > 0n) {
-          itemsToInsert.push({ tenantId: tenant.tenantId, payrollId: payroll.id, itemType: 'allowance', itemName: `Lembur (${Number(overtimeHours.toFixed(2))} jam)`, amount: fromCents(allowanceCents) })
+          itemsToInsert.push({ tenantId: tenant.tenantId, payrollId: payroll.id, itemType: 'allowance', itemName: `Lembur (${Number(overtimeHours.toFixed(2))} jam)`, amount: fromCents(allowanceCents), source: 'work_entry' })
         }
         if (deductionCents > 0n) {
-          itemsToInsert.push({ tenantId: tenant.tenantId, payrollId: payroll.id, itemType: 'deduction', itemName: 'Potongan cuti tidak berbayar', amount: fromCents(deductionCents) })
+          itemsToInsert.push({ tenantId: tenant.tenantId, payrollId: payroll.id, itemType: 'deduction', itemName: 'Potongan cuti tidak berbayar', amount: fromCents(deductionCents), source: 'work_entry' })
         }
         if (itemsToInsert.length > 0) {
           await tx.insert(payrollItems).values(itemsToInsert)
@@ -460,6 +460,241 @@ payrollRouter.post('/generate', validate(generatePayrollSchema, 'json'), async (
   }
 
   return c.json({ created, skipped, periodMonth: body.periodMonth, periodYear: body.periodYear })
+})
+
+function canAccessPayroll(c: Context, row: { userId: string }): boolean {
+  const authUser = c.get('user') as { id: string }
+  return row.userId === authUser.id || isPrivileged(c)
+}
+
+const workEntrySchema = z.object({
+  workType: z.enum(['attendance', 'leave_paid', 'leave_unpaid', 'overtime']),
+  workDate: z.string().min(10).max(10),
+  durationDays: z.number().min(0).default(0),
+  durationHours: z.number().min(0).default(0),
+  amount: moneyString.optional(),
+})
+
+payrollRouter.post('/:id/work-entries', validate(workEntrySchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id } = c.req.param()
+  const body = getValidated<typeof workEntrySchema>(c, 'json')!
+  try {
+    const entryCreated = await db.transaction(async (tx) => {
+      const row = await lockPayrollRow(tx, tenant.tenantId, id)
+      if (!row || !canAccessPayroll(c, row)) throw new PayrollError(404, 'Payroll not found')
+      if (row.status !== 'draft') throw new PayrollError(409, 'Work entry hanya dapat diubah pada payslip draft')
+      const [entry] = await tx.insert(payrollWorkEntries).values({
+        tenantId: tenant.tenantId, payrollId: id, userId: row.userId,
+        workType: body.workType, workDate: body.workDate.slice(0, 10),
+        durationDays: String(body.durationDays), durationHours: String(body.durationHours),
+        amount: body.amount ?? null,
+      }).returning()
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'payroll.work_entry_create', module: 'hris', recordId: entry.id,
+        newValues: { payrollId: id, workType: body.workType, workDate: body.workDate },
+      }, auditMeta(c))
+      return entry
+    })
+    return c.json({ workEntry: entryCreated }, 201)
+  } catch (e) {
+    if (e instanceof PayrollError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
+})
+
+payrollRouter.delete('/work-entries/:entryId', async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { entryId } = c.req.param()
+  try {
+    await db.transaction(async (tx) => {
+      const rows = await tx.execute(sql`
+        select id, payroll_id, user_id from payroll_work_entries
+        where id = ${entryId} and tenant_id = ${tenant.tenantId}
+        for update
+      `)
+      const entry = (rows as unknown as Array<Record<string, unknown>>)[0] as Record<string, unknown> | undefined
+      if (!entry) throw new PayrollError(404, 'Work entry not found')
+      const row = await lockPayrollRow(tx, tenant.tenantId, String(entry.payroll_id))
+      if (!row || !canAccessPayroll(c, row)) throw new PayrollError(404, 'Payroll not found')
+      if (row.status !== 'draft') throw new PayrollError(409, 'Work entry hanya dapat dihapus pada payslip draft')
+      await tx.delete(payrollWorkEntries).where(eq(payrollWorkEntries.id, entryId))
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'payroll.work_entry_delete', module: 'hris', recordId: entryId,
+        oldValues: { payrollId: String(entry.payroll_id) },
+      }, auditMeta(c))
+    })
+    return c.json({ message: 'Work entry deleted' })
+  } catch (e) {
+    if (e instanceof PayrollError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
+})
+
+/**
+ * Compute payslip (padanan tombol Compute Odoo): hitung ulang
+ * komponen otomatis dari work entries + attachments aktif.
+ * Item manual (source='manual') tidak disentuh.
+ */
+payrollRouter.post('/:id/compute', async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id } = c.req.param()
+  try {
+    const result = await db.transaction(async (tx) => {
+      const row = await lockPayrollRow(tx, tenant.tenantId, id)
+      if (!row || !canAccessPayroll(c, row)) throw new PayrollError(404, 'Payroll not found')
+      if (row.status !== 'draft') throw new PayrollError(409, 'Compute hanya dapat dijalankan pada payslip draft')
+
+      const entries = await tx.select().from(payrollWorkEntries)
+        .where(and(eq(payrollWorkEntries.payrollId, id), eq(payrollWorkEntries.tenantId, tenant.tenantId)))
+      await tx.delete(payrollItems).where(and(eq(payrollItems.payrollId, id), sql`${payrollItems.source} in ('work_entry', 'attachment')`))
+
+      const basicCents = toCents(row.basicSalary)
+      let overtimeCents = 0n
+      let overtimeHours = 0
+      let unpaidDays = 0
+      for (const e of entries) {
+        if (e.workType === 'overtime') {
+          overtimeHours += Number(e.durationHours)
+          overtimeCents += e.amount != null
+            ? toCents(e.amount)
+            : BigInt(Math.round((Number(basicCents) / 173) * Number(e.durationHours) * 1.5))
+        } else if (e.workType === 'leave_unpaid') {
+          unpaidDays += Number(e.durationDays)
+        }
+      }
+
+      const autoItems: Array<typeof payrollItems.$inferInsert> = []
+      if (overtimeCents > 0n) {
+        autoItems.push({ tenantId: tenant.tenantId, payrollId: id, itemType: 'allowance', itemName: `Lembur (${Number(overtimeHours.toFixed(2))} jam)`, amount: fromCents(overtimeCents), source: 'work_entry' })
+      }
+      const monthStart = `${row.periodYear}-${String(row.periodMonth).padStart(2, '0')}-01`
+      const monthEnd = ymdOf(Date.UTC(row.periodYear, row.periodMonth, 0))
+      const workingDaysInMonth = workingDaysBetween(monthStart, monthEnd)
+      if (unpaidDays > 0 && workingDaysInMonth > 0) {
+        const ded = BigInt(Math.round((Number(basicCents) / workingDaysInMonth) * unpaidDays))
+        if (ded > 0n) autoItems.push({ tenantId: tenant.tenantId, payrollId: id, itemType: 'deduction', itemName: 'Potongan cuti tidak berbayar', amount: fromCents(ded), source: 'work_entry' })
+      }
+
+      const atts = await tx.select().from(payrollAttachments)
+        .where(and(eq(payrollAttachments.tenantId, tenant.tenantId), eq(payrollAttachments.userId, row.userId), eq(payrollAttachments.status, 'active'), isNull(payrollAttachments.deletedAt), sql`${payrollAttachments.startDate} <= ${monthEnd}`))
+      for (const att of atts) {
+        const installment = toCents(att.installmentAmount)
+        const remaining = toCents(att.remainingAmount)
+        const due = installment < remaining ? installment : remaining
+        if (due > 0n) {
+          autoItems.push({ tenantId: tenant.tenantId, payrollId: id, itemType: 'deduction', itemName: `Pinjaman — ${att.name}`, amount: fromCents(due), source: 'attachment', attachmentId: att.id })
+        }
+      }
+
+      if (autoItems.length > 0) {
+        await tx.insert(payrollItems).values(autoItems)
+      }
+
+      const manualItems = await tx.select().from(payrollItems)
+        .where(and(eq(payrollItems.payrollId, id), eq(payrollItems.tenantId, tenant.tenantId), eq(payrollItems.source, 'manual'), isNull(payrollItems.deletedAt)))
+      const sumByType = (t: string) => manualItems.filter((i) => i.itemType === t).reduce((acc, i) => acc + toCents(i.amount), 0n)
+      const allowanceCents = sumByType('allowance') + overtimeCents
+      const deductionCents = sumByType('deduction')
+        + autoItems.filter((i) => i.itemType === 'deduction').reduce((acc, i) => acc + toCents(i.amount), 0n)
+      const netCents = computeNetCents(row.basicSalary, fromCents(allowanceCents), fromCents(deductionCents))
+      if (netCents < 0n) throw new PayrollError(400, 'Potongan melebihi gaji pada hitung ulang')
+
+      const [updated] = await tx.update(payrolls)
+        .set({ totalAllowances: fromCents(allowanceCents), totalDeductions: fromCents(deductionCents), netSalary: fromCents(netCents), updatedAt: new Date() })
+        .where(eq(payrolls.id, id))
+        .returning()
+      const allItems = await tx.query.payrollItems.findMany({
+        where: and(eq(payrollItems.payrollId, id), eq(payrollItems.tenantId, tenant.tenantId), isNull(payrollItems.deletedAt)),
+      })
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'payroll.compute', module: 'hris', recordId: id,
+        newValues: { workEntries: entries.length, autoItems: autoItems.length, netSalary: fromCents(netCents) },
+      }, auditMeta(c))
+      return { payroll: updated, items: allItems, workEntries: entries }
+    })
+    return c.json(result)
+  } catch (e) {
+    if (e instanceof PayrollError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
+})
+
+const attachmentSchema = z.object({
+  userId: z.string().uuid(),
+  name: z.string().min(1).max(255),
+  totalAmount: moneyString,
+  installmentAmount: moneyString,
+  startDate: z.string().min(10).max(10),
+  notes: z.string().max(500).optional(),
+})
+
+payrollRouter.get('/attachments', async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const targetUserId = c.req.query('userId') || authUser.id
+  if (targetUserId !== authUser.id && !isPrivileged(c)) {
+    return c.json({ error: 'Attachments karyawan lain hanya untuk admin' }, 403)
+  }
+  const data = await db.query.payrollAttachments.findMany({
+    where: and(eq(payrollAttachments.tenantId, tenant.tenantId), eq(payrollAttachments.userId, targetUserId), isNull(payrollAttachments.deletedAt)),
+    orderBy: (fields, { desc }) => [desc(fields.createdAt)],
+  })
+  return c.json({ attachments: data })
+})
+
+payrollRouter.post('/attachments', validate(attachmentSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof attachmentSchema>(c, 'json')!
+  if (body.userId !== authUser.id && !isPrivileged(c)) {
+    return c.json({ error: 'Hanya admin yang dapat membuat attachment untuk karyawan lain' }, 403)
+  }
+  try {
+    const saved = await db.transaction(async (tx) => {
+      if (body.userId !== authUser.id) {
+        const member = await tx.query.tenantMembers.findFirst({
+          where: and(eq(tenantMembers.tenantId, tenant.tenantId), eq(tenantMembers.userId, body.userId)),
+          columns: { userId: true },
+        })
+        if (!member) throw new PayrollError(404, 'User not found in this tenant')
+      }
+      const [row] = await tx.insert(payrollAttachments).values({
+        tenantId: tenant.tenantId, userId: body.userId, name: body.name,
+        totalAmount: body.totalAmount, installmentAmount: body.installmentAmount,
+        remainingAmount: body.totalAmount, startDate: body.startDate.slice(0, 10),
+        notes: body.notes ?? null, createdBy: authUser.id,
+      }).returning()
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'payroll.attachment_create', module: 'hris', recordId: row.id,
+        newValues: { userId: body.userId, name: body.name, totalAmount: body.totalAmount, installmentAmount: body.installmentAmount },
+      }, auditMeta(c))
+      return row
+    })
+    return c.json({ attachment: saved }, 201)
+  } catch (e) {
+    if (e instanceof PayrollError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
+})
+
+payrollRouter.patch('/attachments/:id', async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id } = c.req.param()
+  const [att] = await db.select().from(payrollAttachments)
+    .where(and(eq(payrollAttachments.id, id), eq(payrollAttachments.tenantId, tenant.tenantId), isNull(payrollAttachments.deletedAt)))
+    .limit(1)
+  if (!att) return c.json({ error: 'Attachment not found' }, 404)
+  if (att.userId !== authUser.id && !isPrivileged(c)) return c.json({ error: 'Attachment not found' }, 404)
+  const [updated] = await db.update(payrollAttachments)
+    .set({ status: 'cancelled', updatedAt: new Date() })
+    .where(eq(payrollAttachments.id, id))
+    .returning()
+  return c.json({ attachment: updated })
 })
 
 const patchPayrollSchema = z.object({
@@ -521,11 +756,34 @@ payrollRouter.patch('/:id', validate(patchPayrollSchema, 'json'), async (c) => {
         .where(eq(payrolls.id, id))
         .returning()
 
+      // Salary attachments: sisa pinjaman berkurang sebesar potongan periode ini.
+      const applyAttachmentPayments = async (sign: 1 | -1) => {
+        const attItems = await tx.select().from(payrollItems)
+          .where(and(eq(payrollItems.payrollId, id), eq(payrollItems.source, 'attachment')))
+        for (const it of attItems) {
+          if (!it.attachmentId) continue
+          const amt = toCents(it.amount)
+          const [att] = await tx.select().from(payrollAttachments)
+            .where(and(eq(payrollAttachments.id, it.attachmentId), eq(payrollAttachments.tenantId, tenant.tenantId)))
+            .limit(1)
+          if (!att) continue
+          const remaining = toCents(att.remainingAmount) + (sign === 1 ? -amt : amt)
+          await tx.update(payrollAttachments)
+            .set({
+              remainingAmount: fromCents(remaining < 0n ? 0n : remaining),
+              status: att.status === 'cancelled' ? 'cancelled' : remaining <= 0n ? 'completed' : 'active',
+              updatedAt: new Date(),
+            })
+            .where(eq(payrollAttachments.id, att.id))
+        }
+      }
+
       let action = 'payroll.update'
       if (targetStatus === 'paid' && row.status === 'processed') {
         await postPayrollJournal(tx, tenant.tenantId, authUser.id, {
           ...row, basicSalary: basic, totalAllowances: allowances, totalDeductions: deductions, netSalary: fromCents(netCents),
         })
+        await applyAttachmentPayments(1)
         action = 'payroll.pay'
       } else if (targetStatus === 'processed' && row.status === 'draft') {
         action = 'payroll.process'
@@ -589,6 +847,21 @@ payrollRouter.post('/:id/void', validate(voidPayrollSchema, 'json'), async (c) =
           entryDate: todayWIB(),
           memo: body.reason,
         })
+      }
+
+      // Pulihkan sisa pinjaman yang terpotong pada payroll yang di-void ini.
+      const attItems = await tx.select().from(payrollItems)
+        .where(and(eq(payrollItems.payrollId, id), eq(payrollItems.source, 'attachment')))
+      for (const it of attItems) {
+        if (!it.attachmentId) continue
+        const [att] = await tx.select().from(payrollAttachments)
+          .where(and(eq(payrollAttachments.id, it.attachmentId), eq(payrollAttachments.tenantId, tenant.tenantId)))
+          .limit(1)
+        if (!att) continue
+        const remaining = toCents(att.remainingAmount) + toCents(it.amount)
+        await tx.update(payrollAttachments)
+          .set({ remainingAmount: fromCents(remaining), status: att.status === 'completed' ? 'active' : att.status, updatedAt: new Date() })
+          .where(eq(payrollAttachments.id, att.id))
       }
 
       await recordAuditTx(tx, tenant.tenantId, authUser.id, {

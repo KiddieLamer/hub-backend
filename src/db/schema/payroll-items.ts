@@ -9,6 +9,8 @@ export const payrollItems = pgTable('payroll_items', {
   itemType: varchar('item_type', { length: 20 }).notNull(),
   itemName: varchar('item_name', { length: 100 }).notNull(),
   amount: decimal('amount', { precision: 15, scale: 2 }).notNull(),
+  source: varchar('source', { length: 20 }).default('manual').notNull(), // manual | work_entry | attachment
+  attachmentId: uuid('attachment_id'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   deletedAt: timestamp('deleted_at'),
 })
