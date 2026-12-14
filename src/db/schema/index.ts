@@ -49,6 +49,7 @@ export { expenseCategories, type ExpenseCategory, type NewExpenseCategory } from
 export { expenseClaims, type ExpenseClaim, type NewExpenseClaim } from './expense-claims'
 export { departmentBudgets, type DepartmentBudget, type NewDepartmentBudget } from './department-budgets'
 export { invoices, type Invoice, type NewInvoice } from './invoices'
+export { paymentTerms, vendorBills, vendorBillLines, vendorBillPayments, invoiceInstallments, type PaymentTerm, type NewPaymentTerm, type VendorBill, type NewVendorBill, type VendorBillLine, type NewVendorBillLine, type VendorBillPayment, type NewVendorBillPayment, type InvoiceInstallment, type NewInvoiceInstallment } from './vendor-bills'
 export { partnerContracts, type PartnerContract, type NewPartnerContract } from './partner-contracts'
 export { socialPosts, type SocialPost, type NewSocialPost } from './social-posts'
 export { invoiceItems, type InvoiceItem, type NewInvoiceItem } from './invoice-items'

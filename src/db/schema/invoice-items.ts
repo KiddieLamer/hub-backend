@@ -6,6 +6,7 @@ import { financeTaxCodes } from './finance-extras'
 export const invoiceItems = pgTable('invoice_items', {
   id: uuid('id').defaultRandom().primaryKey(),
   invoiceId: uuid('invoice_id').references(() => invoices.id, { onDelete: 'cascade' }).notNull(),
+  originalItemId: uuid('original_item_id'),
   catalogItemId: uuid('catalog_item_id').references(() => catalogItems.id, { onDelete: 'set null' }),
   itemName: varchar('item_name', { length: 255 }).notNull(),
   description: text('description'),

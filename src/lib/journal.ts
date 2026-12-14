@@ -30,6 +30,9 @@ const DEFAULT_ACCOUNTS: Array<{ code: string; name: string; type: AccountType }>
   { code: '1501', name: 'Aset Tetap', type: 'fixed_asset' },
   { code: '1591', name: 'Akumulasi Penyusutan', type: 'accumulated_depreciation' },
   { code: '6103', name: 'Beban Penyusutan', type: 'expense' },
+  { code: '1104', name: 'PPN Masukan', type: 'receivable' },
+  { code: '6104', name: 'Beban Operasional', type: 'expense' },
+  { code: '6105', name: 'Diskon Penjualan', type: 'expense' },
 ]
 
 const ACCOUNT_TYPES: AccountType[] = ['receivable', 'cash', 'revenue', 'tax_payable', 'inventory', 'payable', 'expense']

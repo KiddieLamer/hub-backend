@@ -491,6 +491,27 @@
       "when": 1797275572223,
       "tag": "0069_v1_pos_ops_barcode_pin_ship",
       "breakpoints": true
+    },
+    {
+      "idx": 70,
+      "version": "7",
+      "when": 1797276482320,
+      "tag": "0070_v1_finance_vendor_bills_terms",
+      "breakpoints": true
+    },
+    {
+      "idx": 71,
+      "version": "7",
+      "when": 1797276706599,
+      "tag": "0071_v1_invoice_item_original_ref",
+      "breakpoints": true
+    },
+    {
+      "idx": 72,
+      "version": "7",
+      "when": 1797292800000,
+      "tag": "0072_payment_discount",
+      "breakpoints": true
     }
   ]
 }

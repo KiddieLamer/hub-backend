@@ -3,8 +3,10 @@ import { z } from 'zod'
 import { eq, and, SQL, ilike, count, isNull, desc, sql, inArray } from 'drizzle-orm'
 import { parsePagination, paginated } from '../../../lib/pagination'
 import { db } from '../../../db'
-import { invoices, invoiceItems, paymentsReceived, clients, catalogItems, financeTaxCodes } from '../../../db/schema'
-import { toCents, fromCents, lineAmountCents, taxCents, quantizeMoney, isScale2Money, sumCents, derivedRatePercent } from '../../../lib/money'
+import { invoices, invoiceItems, paymentsReceived, clients, catalogItems, financeTaxCodes, paymentTerms, invoiceInstallments } from '../../../db/schema'
+import { toCents, fromCents, lineAmountCents, taxCents, quantizeMoney, isScale2Money, sumCents, derivedRatePercent, divRoundHalfUp } from '../../../lib/money'
+import { applyStockMovement } from '../../../lib/stock'
+import { ensureDefaultAccounts } from '../../../lib/journal'
 import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { recordAudit } from '../../../lib/audit'
 import { postJournalEntry, reverseJournalEntry, findEntryBySource, JournalPostingError } from '../../../lib/journal'
@@ -37,7 +39,7 @@ function isUniqueViolation(err: unknown): boolean {
  */
 async function lockInvoice(tx: Tx, tenantId: string, invoiceId: string) {
   const rows = await tx.execute(sql`
-    select id, grand_total, amount_paid, status, subtotal, discount_amount, tax_amount, issue_date, client_id, invoice_number
+    select id, grand_total, amount_paid, status, subtotal, discount_amount, tax_amount, issue_date, client_id, invoice_number, credited_amount, cash_discount_pct, cash_discount_days, currency, invoice_type, due_date
     from invoices
     where id = ${invoiceId} and tenant_id = ${tenantId} and deleted_at is null
     for update
@@ -47,7 +49,8 @@ async function lockInvoice(tx: Tx, tenantId: string, invoiceId: string) {
   return row as {
     id: string; grand_total: string; amount_paid: string; status: string;
     subtotal: string; discount_amount: string; tax_amount: string;
-    issue_date: string; client_id: string; invoice_number: string
+    issue_date: string; client_id: string; invoice_number: string;
+    credited_amount: string; cash_discount_pct: string | null; cash_discount_days: number | null; currency: string; invoice_type: string; due_date: string
   }
 }
 
@@ -55,18 +58,87 @@ async function lockInvoice(tx: Tx, tenantId: string, invoiceId: string) {
  * Hitung ulang amount_paid dari ledger pembayaran aktif (non-void) dan derivasikan
  * status — semua numerik di SQL, tanpa float aplikasi.
  */
+async function allocateInstallments(tx: Tx, tenantId: string, invoiceId: string, cents: bigint) {
+  if (cents <= 0n) return
+  const rows = await tx.select().from(invoiceInstallments)
+    .where(and(eq(invoiceInstallments.invoiceId, invoiceId), eq(invoiceInstallments.tenantId, tenantId)))
+    .orderBy(invoiceInstallments.dueDate)
+  let remaining = cents
+  for (const inst of rows) {
+    if (remaining <= 0n) break
+    const owed = toCents(inst.amount) - toCents(inst.paidAmount)
+    if (owed <= 0n) continue
+    const applied = owed < remaining ? owed : remaining
+    await tx.update(invoiceInstallments)
+      .set({ paidAmount: fromCents(toCents(inst.paidAmount) + applied) })
+      .where(eq(invoiceInstallments.id, inst.id))
+    remaining -= applied
+  }
+}
+
+async function deallocateInstallments(tx: Tx, tenantId: string, invoiceId: string, cents: bigint) {
+  if (cents <= 0n) return
+  const rows = await tx.select().from(invoiceInstallments)
+    .where(and(eq(invoiceInstallments.invoiceId, invoiceId), eq(invoiceInstallments.tenantId, tenantId)))
+    .orderBy(desc(invoiceInstallments.dueDate))
+  let remaining = cents
+  for (const inst of rows) {
+    if (remaining <= 0n) break
+    const paid = toCents(inst.paidAmount)
+    if (paid <= 0n) continue
+    const removed = paid < remaining ? paid : remaining
+    await tx.update(invoiceInstallments)
+      .set({ paidAmount: fromCents(paid - removed) })
+      .where(eq(invoiceInstallments.id, inst.id))
+    remaining -= removed
+  }
+}
+
+function addDaysYmd(ymd: string, days: number): string {
+  const d = new Date(`${ymd.slice(0, 10)}T00:00:00Z`)
+  d.setUTCDate(d.getUTCDate() + days)
+  return d.toISOString().slice(0, 10)
+}
+
+/** Diskon tunai bila pembayaran dalam jendela diskon invoice dan melunasi sisa. */
+function computeCashDiscountCents(
+  invoice: { grand_total: string; credited_amount: string; cash_discount_pct: string | null; cash_discount_days: number | null; issue_date: string },
+  paidEffectiveCents: bigint,
+  paymentCents: bigint,
+  payYmd: string,
+): bigint {
+  if (!invoice.cash_discount_pct || invoice.cash_discount_days == null) return 0n
+  const deadline = addDaysYmd(String(invoice.issue_date), Number(invoice.cash_discount_days))
+  if (payYmd > deadline) return 0n
+  const remaining = toCents(invoice.grand_total) - toCents(invoice.credited_amount ?? '0.00') - paidEffectiveCents
+  if (remaining <= 0n) return 0n
+  const pctScaled = toCents(invoice.cash_discount_pct)
+  const required = divRoundHalfUp(remaining * (10000n - pctScaled), 10000n)
+  return paymentCents >= required ? remaining - paymentCents : 0n
+}
+
+async function paidEffectiveCents(tx: Tx, tenantId: string, invoiceId: string): Promise<bigint> {
+  const rows = await tx.execute(sql`
+    select coalesce(sum(amount + discount_amount), 0) as total from payments_received
+    where invoice_id = ${invoiceId} and tenant_id = ${tenantId} and voided_at is null
+  `)
+  return toCents(String((rows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
+}
+
 async function recomputeInvoiceBalance(tx: Tx, tenantId: string, invoiceId: string) {
   const rows = await tx.execute(sql`
     with s as (
-      select coalesce(sum(amount), 0)::numeric as total
+      select coalesce(sum(amount), 0)::numeric as total,
+             coalesce(sum(amount + discount_amount), 0)::numeric as effective_total
       from payments_received
       where invoice_id = ${invoiceId} and voided_at is null
     )
     update invoices i
     set amount_paid = s.total,
         status = case
-          when s.total >= i.grand_total then 'paid'
-          when s.total > 0 then 'partially_paid'
+          when i.credited_amount >= i.grand_total and i.grand_total > 0 then 'credited'
+          when s.effective_total >= (i.grand_total - i.credited_amount) then 'paid'
+          when s.effective_total > 0 then 'partially_paid'
           when i.status = 'draft' then 'draft'
           else 'sent'
         end,
@@ -84,12 +156,13 @@ async function recomputeInvoiceBalance(tx: Tx, tenantId: string, invoiceId: stri
  * tetap sumber untuk transisi manual dan jalur pembayaran.
  */
 function effectiveInvoiceStatus(
-  row: { status: string; grandTotal: string; amountPaid: string; dueDate: string },
+  row: { status: string; grandTotal: string; amountPaid: string; dueDate: string; creditedAmount?: string },
   today: string,
 ): string {
-  if (row.status === 'paid' || row.status === 'cancelled') return row.status
+  if (row.status === 'paid' || row.status === 'cancelled' || row.status === 'credited') return row.status
   const due = String(row.dueDate).slice(0, 10)
-  if (due && due < today && toCents(row.grandTotal) - toCents(row.amountPaid) > 0n) return 'overdue'
+  const remaining = toCents(row.grandTotal) - toCents(row.creditedAmount ?? '0.00') - toCents(row.amountPaid)
+  if (due && due < today && remaining > 0n) return 'overdue'
   return row.status
 }
 
@@ -122,6 +195,9 @@ const createInvoiceSchema = z.object({
   taxRate: z.number().min(0).max(100).default(11),
   discountAmount: z.number().min(0).default(0),
   notes: z.string().optional(),
+  paymentTermId: z.string().uuid().nullable().optional(),
+  currency: z.string().max(10).optional(),
+  exchangeRate: z.number().positive().optional(),
   items: z.array(z.object({
     catalogItemId: z.string().uuid().nullable().optional(),
     taxCodeId: z.string().uuid().nullable().optional(),
@@ -423,6 +499,17 @@ invoicesRouter.post('/', validate(createInvoiceSchema, 'json'), async (c) => {
       const grandCents = subtotalCents + taxCentsValue - discountCents
 
       // Nomor dari sequence per tenant bila klien tidak mengirim nomor manual.
+      let termRow: typeof paymentTerms.$inferSelect | null = null
+      if (body.paymentTermId) {
+        const [term] = await tx.select().from(paymentTerms)
+          .where(and(eq(paymentTerms.id, body.paymentTermId), eq(paymentTerms.tenantId, tenant.tenantId), eq(paymentTerms.isActive, true))).limit(1)
+        if (!term) throw new HttpError(404, 'Payment term not found')
+        termRow = term
+      }
+      const effectiveDueDate = termRow
+        ? addDaysYmd(body.issueDate, Math.max(...(termRow.lines as Array<{ days: number }>).map((l) => l.days), 0))
+        : body.dueDate
+
       const invoiceNumber = body.invoiceNumber ?? await nextDocumentNumber(tx, tenant.tenantId, 'invoice')
 
       const [inv] = await tx.insert(invoices).values({
@@ -431,8 +518,13 @@ invoicesRouter.post('/', validate(createInvoiceSchema, 'json'), async (c) => {
         clientId: body.clientId,
         createdBy: authUser.id,
         issueDate: body.issueDate,
-        dueDate: body.dueDate,
+        dueDate: effectiveDueDate,
         status: 'draft',
+        paymentTermId: termRow?.id ?? null,
+        cashDiscountPct: termRow?.cashDiscountPct != null ? String(termRow.cashDiscountPct) : null,
+        cashDiscountDays: termRow?.cashDiscountDays ?? null,
+        currency: body.currency ?? 'IDR',
+        exchangeRate: body.exchangeRate != null ? String(body.exchangeRate) : '1.000000',
         subtotal: fromCents(subtotalCents),
         taxRate: subtotalCents === 0n ? quantizeMoney(headerRate) : derivedRatePercent(taxCentsValue, subtotalCents),
         taxAmount: fromCents(taxCentsValue),
@@ -459,6 +551,24 @@ invoicesRouter.post('/', validate(createInvoiceSchema, 'json'), async (c) => {
           }
         }),
       )
+
+      if (termRow) {
+        const termLines = termRow.lines as Array<{ percent: number; days: number }>
+        let allocated = 0n
+        const instRows = termLines.map((tl, idx) => {
+          const isLast = idx === termLines.length - 1
+          const amt = isLast ? grandCents - allocated : divRoundHalfUp(grandCents * toCents(String(tl.percent)), 10000n)
+          allocated += amt
+          return {
+            tenantId: tenant.tenantId,
+            invoiceId: inv.id,
+            dueDate: addDaysYmd(body.issueDate, tl.days),
+            amount: fromCents(amt),
+            paidAmount: '0.00',
+          }
+        })
+        if (instRows.length > 0) await tx.insert(invoiceInstallments).values(instRows)
+      }
 
       return inv
     })
@@ -610,6 +720,282 @@ invoicesRouter.patch('/:id', validate(createInvoiceSchema.partial(), 'json'), as
 })
 
 // Record payment
+const creditNoteSchema = z.object({
+  reason: z.string().max(500).optional(),
+  lines: z.array(z.object({
+    itemId: z.string().uuid(),
+    quantity: z.number().positive(),
+  })).min(1).optional(),
+})
+
+/**
+ * Credit note (ala Odoo Refund): dokumen reversal atas invoice yang
+ * sudah terbit — prorata per baris, stok tracked kembali, piutang
+ * berkurang sebesar kredit. Sekali parsial bisa berulang sampai lunas.
+ */
+invoicesRouter.post('/:id/credit-note', validate(creditNoteSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id } = c.req.param()
+  const body = getValidated<typeof creditNoteSchema>(c, 'json')!
+  try {
+    const creditNote = await db.transaction(async (tx) => {
+      const locked = await lockInvoice(tx, tenant.tenantId, id)
+      if ((locked as any).invoice_type && (locked as any).invoice_type !== 'invoice') {
+        throw new HttpError(400, 'Credit note hanya dapat dibuat dari invoice pelanggan')
+      }
+      if (locked.status === 'draft' || locked.status === 'cancelled' || locked.status === 'credited') {
+        throw new HttpError(409, `Invoice berstatus ${locked.status} tidak dapat dikredit`)
+      }
+      const items = await tx.select().from(invoiceItems).where(eq(invoiceItems.invoiceId, id))
+      if (items.length === 0) throw new HttpError(400, 'Invoice tidak memiliki baris')
+
+      const priorCNs = await tx.select({ id: invoices.id, discountAmount: invoices.discountAmount }).from(invoices)
+        .where(and(eq(invoices.reversalOfId, id), eq(invoices.invoiceType, 'credit_note'), isNull(invoices.deletedAt)))
+      const creditedQtyByItem = new Map<string, bigint>()
+      const creditedNetByItem = new Map<string, bigint>()
+      if (priorCNs.length > 0) {
+        const cnItems = await tx.select().from(invoiceItems)
+          .where(sql`${invoiceItems.invoiceId} in ${priorCNs.map((x) => x.id)}`)
+        for (const ci of cnItems) {
+          if (!ci.originalItemId) continue
+          creditedQtyByItem.set(ci.originalItemId, (creditedQtyByItem.get(ci.originalItemId) ?? 0n) + toCents(String(ci.quantity)))
+          creditedNetByItem.set(ci.originalItemId, (creditedNetByItem.get(ci.originalItemId) ?? 0n) + toCents(String(ci.amount).replace('-', '')))
+        }
+      }
+      const priorCreditDiscount = priorCNs.reduce((a, x) => a + toCents(String(x.discountAmount).replace('-', '')), 0n)
+      const priorCreditSubtotal = [...creditedNetByItem.values()].reduce((a, b) => a + b, 0n)
+
+      const requested = body.lines
+        ? body.lines.map((l) => ({ itemId: l.itemId, quantityHundredths: toCents(String(l.quantity)) }))
+        : items.map((it) => ({
+            itemId: it.id,
+            quantityHundredths: toCents(String(it.quantity)) - (creditedQtyByItem.get(it.id) ?? 0n),
+          })).filter((r) => r.quantityHundredths > 0n)
+      if (requested.length === 0) throw new HttpError(400, 'Tidak ada sisa baris yang dapat dikredit')
+
+      type CreditLine = { item: typeof items[number]; qtyHundredths: bigint; netCents: bigint; taxCents: bigint }
+      const creditLines: CreditLine[] = []
+      let creditSubtotal = 0n
+      let creditTax = 0n
+      for (const req of requested) {
+        const item = items.find((i) => i.id === req.itemId)
+        if (!item) throw new HttpError(404, 'Invoice item not found')
+        const origQtyH = toCents(String(item.quantity))
+        const alreadyQtyH = creditedQtyByItem.get(item.id) ?? 0n
+        if (req.quantityHundredths <= 0n || alreadyQtyH + req.quantityHundredths > origQtyH) {
+          throw new HttpError(400, `Qty credit note melebihi sisa untuk ${item.itemName}`)
+        }
+        const lineNetFull = toCents(String(item.amount))
+        const cumulativeNet = divRoundHalfUp(lineNetFull * (alreadyQtyH + req.quantityHundredths), origQtyH)
+        const netCents = cumulativeNet - (creditedNetByItem.get(item.id) ?? 0n)
+        const lineTaxFull = toCents(String(item.taxAmount ?? '0.00'))
+        const cumulativeTax = divRoundHalfUp(lineTaxFull * (alreadyQtyH + req.quantityHundredths), origQtyH)
+        const priorTaxRows = priorCNs.length > 0
+          ? await tx.select({ taxAmount: invoiceItems.taxAmount }).from(invoiceItems)
+              .where(and(sql`${invoiceItems.invoiceId} in ${priorCNs.map((x) => x.id)}`, eq(invoiceItems.originalItemId, item.id)))
+          : []
+        const alreadyTax = priorTaxRows.reduce((a, r) => a + toCents(String(r.taxAmount).replace('-', '')), 0n)
+        const taxCentsLine = cumulativeTax - alreadyTax
+        creditLines.push({ item, qtyHundredths: req.quantityHundredths, netCents, taxCents: taxCentsLine })
+        creditSubtotal += netCents
+        creditTax += taxCentsLine
+      }
+
+      const origSubtotal = toCents(locked.subtotal)
+      const origDiscount = toCents(locked.discount_amount)
+      const cumulativeSubtotal = priorCreditSubtotal + creditSubtotal
+      const cumulativeDiscount = origSubtotal > 0n ? divRoundHalfUp(origDiscount * cumulativeSubtotal, origSubtotal) : 0n
+      const creditDiscount = cumulativeDiscount - priorCreditDiscount
+      const creditGrand = creditSubtotal - creditDiscount + creditTax
+      if (creditGrand <= 0n && creditSubtotal <= 0n) throw new HttpError(400, 'Nilai credit note harus positif')
+
+      const cnNumber = await nextDocumentNumber(tx, tenant.tenantId, 'credit_note')
+      const today = todayYmd()
+      const [cn] = await tx.insert(invoices).values({
+        tenantId: tenant.tenantId,
+        invoiceNumber: cnNumber,
+        clientId: locked.client_id,
+        createdBy: authUser.id,
+        issueDate: today,
+        dueDate: today,
+        status: 'paid',
+        invoiceType: 'credit_note',
+        reversalOfId: id,
+        subtotal: fromCents(-creditSubtotal),
+        taxRate: creditSubtotal === 0n ? '0.00' : derivedRatePercent(creditTax, creditSubtotal),
+        taxAmount: fromCents(-creditTax),
+        discountAmount: fromCents(-creditDiscount),
+        grandTotal: fromCents(-creditGrand),
+        amountPaid: '0.00',
+        creditedAmount: '0.00',
+        currency: (locked as any).currency ?? 'IDR',
+        exchangeRate: '1.000000',
+        paymentTermId: null,
+        cashDiscountPct: null,
+        cashDiscountDays: null,
+        notes: body.reason ? `Credit note atas ${locked.invoice_number} — ${body.reason}` : `Credit note atas ${locked.invoice_number}`,
+      }).returning()
+
+      await tx.insert(invoiceItems).values(creditLines.map((cl) => ({
+        invoiceId: cn.id,
+        originalItemId: cl.item.id,
+        catalogItemId: cl.item.catalogItemId,
+        itemName: cl.item.itemName,
+        description: cl.item.description ?? null,
+        quantity: quantizeMoney(String(Number(cl.qtyHundredths) / 100)),
+        unitPrice: String(cl.item.unitPrice),
+        amount: fromCents(-cl.netCents),
+        taxCodeId: cl.item.taxCodeId ?? null,
+        taxCodeSnapshot: cl.item.taxCodeSnapshot ?? null,
+        taxRateSnapshot: quantizeMoney(String(cl.item.taxRateSnapshot ?? '0.00')),
+        taxAmount: fromCents(-cl.taxCents),
+      })))
+
+      const revenueCredit = creditSubtotal - creditDiscount
+      if (creditGrand > 0n) {
+        const taxGroups = new Map<string, { taxCodeId: string | null; cents: bigint }>()
+        for (const cl of creditLines) {
+          if (cl.taxCents <= 0n) continue
+          const key = `${cl.item.taxCodeId ?? ''}|${cl.item.taxCodeSnapshot ?? ''}|${cl.item.taxRateSnapshot ?? ''}`
+          const prev = taxGroups.get(key)
+          taxGroups.set(key, { taxCodeId: cl.item.taxCodeId ?? null, cents: (prev?.cents ?? 0n) + cl.taxCents })
+        }
+        const journalLines: Parameters<typeof postJournalEntry>[3]['lines'] = []
+        if (revenueCredit > 0n) journalLines.push({ accountType: 'revenue', debitCents: revenueCredit, description: `Credit note ${cnNumber}` })
+        for (const g of taxGroups.values()) {
+          journalLines.push({ accountType: 'tax_payable', debitCents: g.cents, taxCodeId: g.taxCodeId, description: `PPN credit note ${cnNumber}` })
+        }
+        journalLines.push({ accountType: 'receivable', creditCents: creditGrand, clientId: locked.client_id, description: `Credit note ${cnNumber}` })
+        await postJournalEntry(tx, tenant.tenantId, authUser.id, {
+          entryDate: today,
+          sourceType: 'credit_note',
+          sourceId: cn.id,
+          sourceNumber: cnNumber,
+          memo: `Credit note atas ${locked.invoice_number}`,
+          lines: journalLines,
+        })
+      }
+
+      for (const cl of creditLines) {
+        let tracked = false
+        if (cl.item.catalogItemId) {
+          const [catItem] = await tx.select({ isTrackInventory: catalogItems.isTrackInventory }).from(catalogItems)
+            .where(eq(catalogItems.id, cl.item.catalogItemId)).limit(1)
+          tracked = Boolean(catItem?.isTrackInventory)
+        }
+        if (tracked && cl.item.catalogItemId) {
+          await applyStockMovement(tx, tenant.tenantId, {
+            itemId: cl.item.catalogItemId,
+            delta: Number(cl.qtyHundredths) / 100,
+            movementType: 'in_refund',
+            performedBy: authUser.id,
+            notes: `Credit note ${cnNumber} atas ${locked.invoice_number}`,
+          })
+        }
+      }
+
+      await tx.update(invoices).set({
+        creditedAmount: fromCents(toCents(locked.credited_amount) + creditGrand),
+      }).where(eq(invoices.id, id))
+      await recomputeInvoiceBalance(tx, tenant.tenantId, id)
+      return cn
+    })
+    await recordAudit(c, tenant.tenantId, {
+      action: 'invoice.credit_note',
+      module: 'finance',
+      recordId: creditNote.id,
+      newValues: { creditNoteNumber: creditNote.invoiceNumber, grandTotal: creditNote.grandTotal, reversalOfId: id },
+    })
+    return c.json({ creditNote }, 201)
+  } catch (err) {
+    if (err instanceof HttpError) return c.json({ error: err.message }, err.status)
+    if (err instanceof JournalPostingError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
+})
+
+const batchPaySchema = z.object({
+  invoiceIds: z.array(z.string().uuid()).min(1).max(100),
+  amount: z.union([z.number().finite(), z.string().min(1)]).optional(),
+  paymentDate: z.string().optional(),
+  paymentMethod: z.enum(['bank_transfer', 'payment_gateway', 'cheque', 'cash']).default('bank_transfer'),
+  referenceNumber: z.string().max(100).optional(),
+})
+
+invoicesRouter.post('/batch-pay', validate(batchPaySchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof batchPaySchema>(c, 'json')!
+  const amountStr = body.amount != null ? String(body.amount) : null
+  if (amountStr != null && (!isScale2Money(amountStr) || toCents(amountStr) <= 0n)) {
+    return c.json({ error: 'Batch amount must be positive with at most 2 decimal places' }, 400)
+  }
+  try {
+    const created = await db.transaction(async (tx) => {
+      const sortedIds = [...new Set(body.invoiceIds)].sort()
+      const lockedRows: Array<Record<string, any>> = []
+      for (const invId of sortedIds) {
+        lockedRows.push(await lockInvoice(tx, tenant.tenantId, invId))
+      }
+      lockedRows.sort((a, b) => String(a.due_date).localeCompare(String(b.due_date)))
+      let budget: bigint | null = amountStr != null ? toCents(amountStr) : null
+      const results: Array<{ invoiceId: string; paymentNumber: string; amount: string }> = []
+      const payYmd = todayYmd(body.paymentDate ? new Date(body.paymentDate) : new Date())
+      for (const row of lockedRows) {
+        if (row.status === 'draft' || row.status === 'cancelled' || row.status === 'credited') {
+          throw new HttpError(400, `Invoice ${row.invoice_number} berstatus ${row.status} tidak dapat dibayar batch`)
+        }
+        if ((row as any).invoice_type && (row as any).invoice_type !== 'invoice') {
+          throw new HttpError(400, `Dokumen ${row.invoice_number} bukan invoice pelanggan`)
+        }
+        const paidEff = await paidEffectiveCents(tx, tenant.tenantId, row.id)
+        const remaining = toCents(row.grand_total) - toCents(row.credited_amount ?? '0.00') - paidEff
+        if (remaining <= 0n) continue
+        const payCents = budget === null ? remaining : (remaining < budget ? remaining : budget)
+        if (payCents <= 0n) continue
+        const paymentNumber = await nextDocumentNumber(tx, tenant.tenantId, 'payment')
+        const [pay] = await tx.insert(paymentsReceived).values({
+          tenantId: tenant.tenantId,
+          paymentNumber,
+          invoiceId: row.id,
+          receivedBy: authUser.id,
+          amount: fromCents(payCents),
+          paymentDate: body.paymentDate ? new Date(body.paymentDate) : new Date(),
+          paymentMethod: body.paymentMethod,
+          referenceNumber: body.referenceNumber ?? null,
+          discountAmount: '0.00',
+        }).returning()
+        await allocateInstallments(tx, tenant.tenantId, row.id, payCents)
+        await postJournalEntry(tx, tenant.tenantId, authUser.id, {
+          entryDate: payYmd,
+          sourceType: 'invoice_payment',
+          sourceId: pay.id,
+          sourceNumber: paymentNumber,
+          lines: [
+            { accountType: 'cash', debitCents: payCents, description: `Batch payment ${paymentNumber}` },
+            { accountType: 'receivable', creditCents: payCents, clientId: row.client_id, description: `Batch payment ${paymentNumber}` },
+          ],
+        })
+        await recomputeInvoiceBalance(tx, tenant.tenantId, row.id)
+        results.push({ invoiceId: row.id, paymentNumber, amount: fromCents(payCents) })
+        if (budget !== null) budget -= payCents
+      }
+      if (budget !== null && budget > 0n) {
+        throw new HttpError(400, `Jumlah batch melebihi total sisa (${fromCents(budget)} tidak terpakai)`)
+      }
+      return results
+    })
+    await recordAudit(c, tenant.tenantId, { action: 'invoice.batch_pay', module: 'finance', newValues: { payments: created } })
+    return c.json({ payments: created }, 201)
+  } catch (err) {
+    if (err instanceof HttpError) return c.json({ error: err.message }, err.status)
+    if (err instanceof JournalPostingError) return c.json({ error: err.message }, err.status)
+    if (isUniqueViolation(err)) return c.json({ error: 'Jurnal untuk peristiwa ini sudah tercatat' }, 409)
+    throw err
+  }
+})
+
 invoicesRouter.post('/:id/payments', validate(recordPaymentSchema, 'json'), async (c) => {
   const tenant = c.get('tenant')
   const authUser = c.get('user')
@@ -629,17 +1015,16 @@ invoicesRouter.post('/:id/payments', validate(recordPaymentSchema, 'json'), asyn
       if (invoice.status === 'cancelled') throw new HttpError(400, 'Invoice is cancelled')
       if (invoice.status === 'draft') throw new HttpError(400, 'Invoice must be sent before payment is recorded')
 
-      // Sisa dihitung numerik di SQL (tanpa float/epsilon aplikasi).
-      const rows = await tx.execute(sql`
-        select (grand_total - amount_paid) as remaining,
-               (${amountStr}::numeric <= grand_total - amount_paid) as ok
-        from invoices
-        where id = ${id} and tenant_id = ${tenant.tenantId} and deleted_at is null
-      `)
-      const check = (rows as unknown as Array<{ remaining: string; ok: boolean }>)[0]
-      if (!check?.ok) {
-        throw new HttpError(400, `Payment exceeds remaining balance (${check?.remaining ?? '0.00'})`)
+      const paidEffBefore = await paidEffectiveCents(tx, tenant.tenantId, id)
+      const remainingCents = toCents(invoice.grand_total) - toCents(invoice.credited_amount ?? '0.00') - paidEffBefore
+      const amountCentsPre = toCents(amountStr)
+      if (amountCentsPre > remainingCents) {
+        throw new HttpError(400, `Payment exceeds remaining balance (${fromCents(remainingCents)})`)
       }
+      const payYmdPre = /^\d{4}-\d{2}-\d{2}/.test(String(body.paymentDate ?? ''))
+        ? String(body.paymentDate).slice(0, 10)
+        : todayYmd(body.paymentDate ? new Date(body.paymentDate) : new Date())
+      const discountCents = computeCashDiscountCents(invoice, paidEffBefore, amountCentsPre, payYmdPre)
 
       const paymentNumber = await nextDocumentNumber(tx, tenant.tenantId, 'payment')
       const [created] = await tx.insert(paymentsReceived).values({
@@ -652,7 +1037,10 @@ invoicesRouter.post('/:id/payments', validate(recordPaymentSchema, 'json'), asyn
         paymentMethod: body.paymentMethod,
         referenceNumber: body.referenceNumber ?? null,
         proofUrl: body.proofUrl ?? null,
+        discountAmount: fromCents(discountCents),
       }).returning()
+
+      await allocateInstallments(tx, tenant.tenantId, id, amountCentsPre + discountCents)
 
       await recomputeInvoiceBalance(tx, tenant.tenantId, id)
 
@@ -662,15 +1050,25 @@ invoicesRouter.post('/:id/payments', validate(recordPaymentSchema, 'json'), asyn
       const payYmd = /^\d{4}-\d{2}-\d{2}/.test(String(body.paymentDate ?? ''))
         ? String(body.paymentDate).slice(0, 10)
         : todayYmd(payDateObj)
+      const journalLines: Parameters<typeof postJournalEntry>[3]['lines'] = [
+        { accountType: 'cash', debitCents: amountCents, description: `Pembayaran ${created.paymentNumber}` },
+      ]
+      if (discountCents > 0n) {
+        await ensureDefaultAccounts(tx, tenant.tenantId)
+        const discRows = await tx.execute(sql`
+          select id from accounts where tenant_id = ${tenant.tenantId} and code = '6105' and is_active = true limit 1
+        `)
+        const discAccountId = (discRows as unknown as Array<Record<string, unknown>>)[0]?.id as string | undefined
+        if (!discAccountId) throw new JournalPostingError(400, 'Akun Diskon Penjualan (6105) tidak ditemukan/aktif')
+        journalLines.push({ accountId: discAccountId, debitCents: discountCents, description: `Diskon tunai ${created.paymentNumber}` })
+      }
+      journalLines.push({ accountType: 'receivable', creditCents: amountCents + discountCents, clientId: invoice.client_id, description: `Pembayaran ${created.paymentNumber}` })
       await postJournalEntry(tx, tenant.tenantId, authUser.id, {
         entryDate: payYmd,
         sourceType: 'invoice_payment',
         sourceId: created.id,
         sourceNumber: created.paymentNumber,
-        lines: [
-          { accountType: 'cash', debitCents: amountCents, description: `Pembayaran ${created.paymentNumber}` },
-          { accountType: 'receivable', creditCents: amountCents, clientId: invoice.client_id, description: `Pembayaran ${created.paymentNumber}` },
-        ],
+        lines: journalLines,
       })
       return created
     })
@@ -721,9 +1119,8 @@ invoicesRouter.post('/:id/payments/:paymentId/void', validate(voidPaymentSchema,
         .where(and(eq(paymentsReceived.id, paymentId), eq(paymentsReceived.invoiceId, id), eq(paymentsReceived.tenantId, tenant.tenantId)))
         .returning()
 
+      await deallocateInstallments(tx, tenant.tenantId, id, toCents(updated.amount) + toCents(String((updated as any).discountAmount ?? '0.00')))
       await recomputeInvoiceBalance(tx, tenant.tenantId, id)
-
-      // P2: void pembayaran adalah reversal penuh entri jurnal payment asalnya
       // (pembayaran sebelum P2 tidak punya entri asal → tidak ada yang direversal).
       const originalEntry = await findEntryBySource(tx, tenant.tenantId, 'invoice_payment', paymentId)
       if (originalEntry) {

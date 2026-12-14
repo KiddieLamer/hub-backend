@@ -1,4 +1,4 @@
-import { pgTable, uuid, varchar, text, date, decimal, timestamp, unique } from 'drizzle-orm/pg-core'
+import { pgTable, uuid, varchar, text, date, decimal, timestamp, unique, integer } from 'drizzle-orm/pg-core'
 import { tenants } from './tenants'
 import { clients } from './clients'
 import { users } from './users'
@@ -14,6 +14,14 @@ export const invoices = pgTable('invoices', {
   issueDate: date('issue_date').notNull(),
   dueDate: date('due_date').notNull(),
   status: varchar('status', { length: 50 }).default('draft').notNull(),
+  invoiceType: varchar('invoice_type', { length: 20 }).default('invoice').notNull(),
+  reversalOfId: uuid('reversal_of_id'),
+  creditedAmount: decimal('credited_amount', { precision: 15, scale: 2 }).default('0.00').notNull(),
+  currency: varchar('currency', { length: 10 }).default('IDR').notNull(),
+  exchangeRate: decimal('exchange_rate', { precision: 15, scale: 6 }).default('1.000000').notNull(),
+  paymentTermId: uuid('payment_term_id'),
+  cashDiscountPct: decimal('cash_discount_pct', { precision: 5, scale: 2 }),
+  cashDiscountDays: integer('cash_discount_days'),
 
   subtotal: decimal('subtotal', { precision: 15, scale: 2 }).notNull(),
   taxRate: decimal('tax_rate', { precision: 5, scale: 2 }).default('11.00').notNull(),

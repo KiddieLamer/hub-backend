@@ -767,3 +767,133 @@ reportsRouter.get('/reconcile-tieout', async (c) => {
     balanced: rows.every((r) => r.balanced),
   })
 })
+
+function agingBucket(daysOverdue: number): string {
+  if (daysOverdue <= 0) return 'current'
+  if (daysOverdue <= 30) return 'd1_30'
+  if (daysOverdue <= 60) return 'd31_60'
+  if (daysOverdue <= 90) return 'd61_90'
+  return 'over_90'
+}
+
+/**
+ * Aging piutang per pelanggan (ala Odoo Aged Receivable): sisa
+ * tagihan per bucket umur dari jatuh tempo. Bila invoice memakai
+ * cicilan termin, yang di-bucket adalah sisa tiap cicilan.
+ */
+reportsRouter.get('/aged-receivables', async (c) => {
+  const tenant = c.get('tenant')
+  const asOf = c.req.query('asOf') ?? new Date().toISOString().slice(0, 10)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(asOf)) return c.json({ error: 'Parameter asOf harus YYYY-MM-DD' }, 400)
+
+  const rows = await db.execute(sql`
+    with open_invoices as (
+      select i.id, i.client_id, i.invoice_number, i.due_date,
+             (i.grand_total - i.credited_amount) as target,
+             coalesce((select sum(amount + discount_amount) from payments_received p where p.invoice_id = i.id and p.voided_at is null), 0) as paid_eff
+      from invoices i
+      where i.tenant_id = ${tenant.tenantId} and i.invoice_type = 'invoice'
+        and i.status in ('sent', 'partially_paid', 'overdue', 'paid')
+        and i.deleted_at is null
+    ),
+    sources as (
+      select o.client_id, o.invoice_number, inst.due_date,
+             (inst.amount - inst.paid_amount) as remaining
+      from open_invoices o
+      join invoice_installments inst on inst.invoice_id = o.id
+      where (inst.amount - inst.paid_amount) > 0
+      union all
+      select o.client_id, o.invoice_number, o.due_date, (o.target - o.paid_eff) as remaining
+      from open_invoices o
+      where not exists (select 1 from invoice_installments inst where inst.invoice_id = o.id)
+        and (o.target - o.paid_eff) > 0
+    )
+    select client_id, invoice_number, due_date, remaining from sources
+    order by client_id, due_date
+  `)
+  const items = rows as unknown as Array<Record<string, unknown>>
+  const byClient = new Map<string, any>()
+  const bucketTotals: Record<string, bigint> = { current: 0n, d1_30: 0n, d31_60: 0n, d61_90: 0n, over_90: 0n }
+  const asOfMs = new Date(`${asOf}T00:00:00Z`).getTime()
+  for (const r of items) {
+    const clientId = String(r.client_id)
+    const dueMs = new Date(`${String(r.due_date).slice(0, 10)}T00:00:00Z`).getTime()
+    const days = Math.floor((asOfMs - dueMs) / 86400000)
+    const bucket = agingBucket(days)
+    const remaining = toCents(String(r.remaining))
+    bucketTotals[bucket] += remaining
+    const entry = byClient.get(clientId) ?? {
+      clientId, total: 0n, buckets: { current: 0n, d1_30: 0n, d31_60: 0n, d61_90: 0n, over_90: 0n }, invoices: [] as any[],
+    }
+    entry.buckets[bucket] += remaining
+    entry.total += remaining
+    entry.invoices.push({ invoiceNumber: String(r.invoice_number), dueDate: String(r.due_date).slice(0, 10), remaining: fromCents(remaining), bucket, daysOverdue: Math.max(0, days) })
+    byClient.set(clientId, entry)
+  }
+  const clients = [...byClient.values()].map((e) => ({
+    clientId: e.clientId,
+    total: fromCents(e.total),
+    buckets: Object.fromEntries(Object.entries(e.buckets).map(([k, v]) => [k, fromCents(v as bigint)])),
+    invoices: e.invoices,
+  })).sort((a, b) => Number(b.total.replace(/[^\d.-]/g, '')) - Number(a.total.replace(/[^\d.-]/g, '')))
+  const grand = Object.values(bucketTotals).reduce((a, b) => a + b, 0n)
+  return c.json({
+    asOf,
+    clients,
+    totals: {
+      total: fromCents(grand),
+      buckets: Object.fromEntries(Object.entries(bucketTotals).map(([k, v]) => [k, fromCents(v)])),
+    },
+  })
+})
+
+/** Aging hutang per vendor dari vendor bills yang sudah diposting. */
+reportsRouter.get('/aged-payables', async (c) => {
+  const tenant = c.get('tenant')
+  const asOf = c.req.query('asOf') ?? new Date().toISOString().slice(0, 10)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(asOf)) return c.json({ error: 'Parameter asOf harus YYYY-MM-DD' }, 400)
+  const rows = await db.execute(sql`
+    select b.vendor_id, b.bill_number, b.due_date,
+           (b.grand_total - b.withholding_amount - b.amount_paid) as remaining
+    from vendor_bills b
+    where b.tenant_id = ${tenant.tenantId}
+      and b.status in ('posted', 'partially_paid')
+      and b.deleted_at is null
+      and (b.grand_total - b.withholding_amount - b.amount_paid) > 0
+    order by b.vendor_id, b.due_date
+  `)
+  const items = rows as unknown as Array<Record<string, unknown>>
+  const byVendor = new Map<string, any>()
+  const bucketTotals: Record<string, bigint> = { current: 0n, d1_30: 0n, d31_60: 0n, d61_90: 0n, over_90: 0n }
+  const asOfMs = new Date(`${asOf}T00:00:00Z`).getTime()
+  for (const r of items) {
+    const vendorId = String(r.vendor_id)
+    const dueMs = new Date(`${String(r.due_date).slice(0, 10)}T00:00:00Z`).getTime()
+    const days = Math.floor((asOfMs - dueMs) / 86400000)
+    const bucket = agingBucket(days)
+    const remaining = toCents(String(r.remaining))
+    bucketTotals[bucket] += remaining
+    const entry = byVendor.get(vendorId) ?? {
+      vendorId, total: 0n, buckets: { current: 0n, d1_30: 0n, d31_60: 0n, d61_90: 0n, over_90: 0n }, bills: [] as any[],
+    }
+    entry.buckets[bucket] += remaining
+    entry.total += remaining
+    entry.bills.push({ billNumber: String(r.bill_number), dueDate: String(r.due_date).slice(0, 10), remaining: fromCents(remaining), bucket, daysOverdue: Math.max(0, days) })
+    byVendor.set(vendorId, entry)
+  }
+  const vendors = [...byVendor.values()].map((e) => ({
+    vendorId: e.vendorId,
+    total: fromCents(e.total),
+    buckets: Object.fromEntries(Object.entries(e.buckets).map(([k, v]) => [k, fromCents(v as bigint)])),
+    bills: e.bills,
+  }))
+  const grand = Object.values(bucketTotals).reduce((a, b) => a + b, 0n)
+  return c.json({
+    asOf,
+    vendors,
+    totals: {
+      total: fromCents(grand),
+      buckets: Object.fromEntries(Object.entries(bucketTotals).map(([k, v]) => [k, fromCents(v)])),
+    },
+  })
+})
