@@ -11,7 +11,7 @@ import { applyStockMovement, consumeReservation, StockError } from '../../../lib
 import { stockReservations, posSales, posSaleLines, posSalePayments, posSessions, clients, catalogItems, invoices, invoiceItems, posConfigs, posTables, posStores, financeTaxCodes, tenants, users } from '../../../db/schema'
 import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { postJournalEntry, ensureDefaultAccounts, JournalPostingError } from '../../../lib/journal'
-import { fromCents, toCents, lineAmountCents } from '../../../lib/money'
+import { fromCents, toCents, lineAmountCents, divRoundHalfUp } from '../../../lib/money'
 import { recordAuditTx } from '../../../lib/audit'
 
 type Variables = AuthVariables & TenantVariables
@@ -408,10 +408,11 @@ posSalesRouter.get('/report', async (c) => {
   const rows = await db.execute(sql`
     select s.store_id,
            coalesce(st.name, 'Tanpa toko') as store_name,
-           count(*) filter (where s.status = 'posted')::int as orders_posted,
-           coalesce(sum(s.total) filter (where s.status = 'posted'), 0) as omzet_posted,
+           count(*) filter (where s.status in ('posted', 'partially_refunded'))::int as orders_posted,
+           coalesce(sum(s.total) filter (where s.status in ('posted', 'partially_refunded')), 0) as omzet_posted,
            count(*) filter (where s.status = 'refunded')::int as orders_refunded,
-           coalesce(sum(s.total) filter (where s.status = 'refunded'), 0) as refund_value
+           count(*) filter (where s.status = 'partially_refunded')::int as orders_partially_refunded,
+           coalesce(sum(s.refunded_amount), 0) as refund_value
     from pos_sales s
     left join pos_stores st on st.id = s.store_id
     where s.tenant_id = ${tenant.tenantId}
@@ -436,6 +437,7 @@ posSalesRouter.get('/report', async (c) => {
       ordersPosted: postedCount,
       omzetPosted: fromCents(posted),
       ordersRefunded: Number(r.orders_refunded ?? 0),
+      ordersPartiallyRefunded: Number(r.orders_partially_refunded ?? 0),
       refundValue: fromCents(refunded),
       omzetNeto: fromCents(neto),
       avgBasket: postedCount > 0 ? fromCents(neto / BigInt(postedCount)) : '0.00',
@@ -476,95 +478,210 @@ posSalesRouter.get('/:id', async (c) => {
   return c.json({ posSale: { ...sale, soldByName: cashier?.fullName ?? null }, lines, payments: effectivePayments })
 })
 
-const refundSchema = z.object({ reason: z.string().max(500).optional() })
+const refundPaymentsSchema = z.array(z.object({
+  method: z.enum(['cash', 'transfer', 'qris', 'card']),
+  amount: z.string().regex(/^\d+(\.\d{1,2})?$/),
+})).min(1).max(8)
+
+const refundLinesSchema = z.object({
+  reason: z.string().max(500).optional(),
+  lines: z.array(z.object({
+    lineId: z.string().uuid(),
+    quantity: z.number().int().positive(),
+  })).min(1),
+  payments: refundPaymentsSchema.optional(),
+})
+
+const fullRefundSchema = z.object({ reason: z.string().max(500).optional() })
+
+type RefundSaleRow = {
+  id: string; sale_number: string; status: string; total: string; payment_method: string
+  tax_amount: string; refunded_amount: string; refunded_tax_amount: string
+}
+type RefundAlloc = { method: string; amountCents: bigint }
 
 /**
- * Refund penjualan penuh (ala Odoo refund): stok kembali via movement
- * in_refund, jurnal reversal dokumen asli (Dr Pendapatan / Cr kas-bank
- * per metode asal; HPP dibalik Dr Persediaan / Cr 6102), status sale
- * menjadi refunded sehingga keluar dari hitungan closing sesi posted.
+ * Eksekusi refund (penuh atau parsial per baris): stok kembali
+ * in_refund, jurnal reversal prorata (pendapatan + PPN dipisah),
+ * baris pembayaran negatif dicatat di pos_sale_payments agar
+ * closing kas ikut berkurang. Status: refunded bila semua baris
+ * lunas direfund, selain itu partially_refunded.
  */
-posSalesRouter.post('/:id/refund', validate(refundSchema, 'json'), async (c) => {
+async function executeRefund(
+  tx: Tx,
+  tenantId: string,
+  authUserId: string,
+  sale: RefundSaleRow,
+  refundLines: Array<{ line: typeof posSaleLines.$inferSelect; alreadyRefundedNetCents: bigint; quantity: number }>,
+  paymentsAlloc: RefundAlloc[],
+  reason: string | undefined,
+  meta: ReturnType<typeof auditMeta>,
+) {
+  const saleTotalCents = toCents(sale.total)
+  const saleTaxCents = toCents(sale.tax_amount ?? '0.00')
+  const saleNetCents = saleTotalCents - saleTaxCents
+
+  const allLines = await tx.select().from(posSaleLines)
+    .where(and(eq(posSaleLines.posSaleId, sale.id), eq(posSaleLines.tenantId, tenantId)))
+  const alreadyNetAllCents = allLines.reduce((a, l) => a + toCents(String(l.refundedAmount ?? '0.00')), 0n)
+
+  let incrementalNet = 0n
+  let cogsReversedCents = 0n
+  for (const entry of refundLines) {
+    const { line, quantity } = entry
+    const lineNetFull = lineAmountCents(line.quantity, String(line.unitPrice)) - toCents(String(line.discountAmount ?? '0.00'))
+    const cumulativeNet = divRoundHalfUp(lineNetFull * BigInt(line.refundedQuantity + quantity), BigInt(line.quantity))
+    incrementalNet += cumulativeNet - entry.alreadyRefundedNetCents
+
+    await applyStockMovement(tx, tenantId, {
+      itemId: line.catalogItemId,
+      delta: quantity,
+      locationId: line.locationId ?? undefined,
+      movementType: 'in_refund',
+      performedBy: authUserId,
+      notes: `Refund POS ${sale.sale_number}`,
+    })
+    const [item] = await tx.select({ isTrackInventory: catalogItems.isTrackInventory })
+      .from(catalogItems)
+      .where(and(eq(catalogItems.id, line.catalogItemId), eq(catalogItems.tenantId, tenantId)))
+      .limit(1)
+    if (item?.isTrackInventory) {
+      const costFull = lineAmountCents(line.quantity, String(line.unitCost))
+      cogsReversedCents += divRoundHalfUp(costFull * BigInt(quantity), BigInt(line.quantity))
+    }
+  }
+  const alreadyTaxRefunded = toCents(sale.refunded_tax_amount ?? '0.00')
+  const cumulativeTaxTarget = saleNetCents > 0n
+    ? divRoundHalfUp(saleTaxCents * (alreadyNetAllCents + incrementalNet), saleNetCents)
+    : 0n
+  const taxRefundCents = cumulativeTaxTarget > alreadyTaxRefunded ? cumulativeTaxTarget - alreadyTaxRefunded : 0n
+  const grandRefundCents = incrementalNet + taxRefundCents
+
+  if (grandRefundCents > 0n) {
+    const cogsAccountId = cogsReversedCents > 0n ? await resolveCogsAccountId(tx, tenantId) : null
+    const hasNonCash = paymentsAlloc.some((pay) => pay.method !== 'cash')
+    const bankAccountId = hasNonCash ? await resolveAccountIdByCode(tx, tenantId, '1001') : null
+    await postJournalEntry(tx, tenantId, authUserId, {
+      entryDate: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date()),
+      sourceType: 'pos_sale_refund',
+      sourceId: sale.id,
+      sourceNumber: sale.sale_number,
+      memo: `Refund POS ${sale.sale_number}${reason ? ` — ${reason}` : ''}`,
+      lines: [
+        ...(incrementalNet > 0n ? [{ accountType: 'revenue' as const, debitCents: incrementalNet, description: `Refund POS ${sale.sale_number}` }] : []),
+        ...(taxRefundCents > 0n ? [{ accountType: 'tax_payable' as const, debitCents: taxRefundCents, description: `Refund PPN POS ${sale.sale_number}` }] : []),
+        ...paymentsAlloc.filter((pay) => pay.amountCents > 0n).map((pay) => pay.method === 'cash'
+          ? { accountType: 'cash' as const, creditCents: pay.amountCents, description: `Refund POS ${sale.sale_number} · tunai` }
+          : { accountId: bankAccountId as string, creditCents: pay.amountCents, description: `Refund POS ${sale.sale_number} · ${pay.method}` }),
+        ...(cogsReversedCents > 0n
+          ? [
+              { accountType: 'inventory' as const, debitCents: cogsReversedCents, description: `Refund HPP POS ${sale.sale_number}` },
+              { accountId: cogsAccountId as string, creditCents: cogsReversedCents, description: `Refund HPP POS ${sale.sale_number}` },
+            ]
+          : []),
+      ],
+    })
+  }
+
+  // Catat pembayaran refund sebagai baris negatif (closing kas ikut).
+  for (const alloc of paymentsAlloc) {
+    if (alloc.amountCents <= 0n) continue
+    await tx.insert(posSalePayments).values({
+      tenantId,
+      posSaleId: sale.id,
+      method: alloc.method,
+      amount: fromCents(-alloc.amountCents),
+    })
+  }
+
+  // Perbarui kuantitas & nominal refunded per baris.
+  let allRefunded = true
+  const refundByLineId = new Map(refundLines.map((e) => [e.line.id, e]))
+  for (const line of allLines) {
+    const entry = refundByLineId.get(line.id)
+    const newQty = line.refundedQuantity + (entry?.quantity ?? 0)
+    if (newQty < line.quantity) allRefunded = false
+    if (entry) {
+      const lineNetFull = lineAmountCents(line.quantity, String(line.unitPrice)) - toCents(String(line.discountAmount ?? '0.00'))
+      const cumulativeNet = divRoundHalfUp(lineNetFull * BigInt(newQty), BigInt(line.quantity))
+      await tx.update(posSaleLines).set({
+        refundedQuantity: newQty,
+        refundedAmount: fromCents(cumulativeNet),
+      }).where(eq(posSaleLines.id, line.id))
+    }
+  }
+
+  const [updated] = await tx.update(posSales).set({
+    status: allRefunded ? 'refunded' : 'partially_refunded',
+    refundedAmount: fromCents(toCents(sale.refunded_amount ?? '0.00') + grandRefundCents),
+    refundedTaxAmount: fromCents(alreadyTaxRefunded + taxRefundCents),
+  }).where(eq(posSales.id, sale.id)).returning()
+
+  await recordAuditTx(tx, tenantId, authUserId, {
+    action: 'pos_sale.refund', module: 'procurement', recordId: sale.id,
+    oldValues: { status: sale.status, total: sale.total, refundedAmount: sale.refunded_amount },
+    newValues: { status: updated.status, refundGrand: fromCents(grandRefundCents), reason: reason ?? null, lines: refundLines.map((e) => e.line.id) },
+  }, meta)
+  return { posSale: updated, refundGrandTotal: fromCents(grandRefundCents), refundNetTotal: fromCents(incrementalNet), refundTaxTotal: fromCents(taxRefundCents) }
+}
+
+async function loadRefundSale(tx: Tx, tenantId: string, id: string): Promise<RefundSaleRow> {
+  const rows = await tx.execute(sql`
+    select id, sale_number, status, total, payment_method, tax_amount, refunded_amount, refunded_tax_amount from pos_sales
+    where id = ${id} and tenant_id = ${tenantId}
+    for update
+  `)
+  const sale = (rows as unknown as Array<Record<string, unknown>>)[0] as RefundSaleRow | undefined
+  if (!sale) throw new StockError(404, 'POS sale not found')
+  if (sale.status !== 'posted' && sale.status !== 'partially_refunded') {
+    throw new StockError(409, `Penjualan berstatus ${sale.status} tidak dapat direfund`)
+  }
+  return sale
+}
+
+function proratePayments(originals: RefundAlloc[], grandCents: bigint, saleTotalCents: bigint): RefundAlloc[] {
+  if (grandCents <= 0n || saleTotalCents <= 0n) return []
+  const positive = originals.filter((o) => o.amountCents > 0n)
+  if (positive.length === 0) return []
+  let allocated = 0n
+  return positive.map((orig, i) => {
+    const amountCents = i === positive.length - 1
+      ? grandCents - allocated
+      : divRoundHalfUp(orig.amountCents * grandCents, saleTotalCents)
+    allocated += amountCents
+    return { method: orig.method, amountCents }
+  }).filter((a) => a.amountCents > 0n)
+}
+
+async function originalPayments(tx: Tx, tenantId: string, sale: RefundSaleRow): Promise<RefundAlloc[]> {
+  const payments = await tx.select().from(posSalePayments)
+    .where(and(eq(posSalePayments.posSaleId, sale.id), eq(posSalePayments.tenantId, tenantId)))
+  const positives = payments.filter((pay) => toCents(pay.amount) > 0n)
+  if (positives.length > 0) return positives.map((pay) => ({ method: pay.method, amountCents: toCents(pay.amount) }))
+  return [{ method: sale.payment_method as string, amountCents: toCents(sale.total) }]
+}
+
+/**
+ * Refund penuh (ala Odoo): seluruh sisa baris yang belum direfund.
+ */
+posSalesRouter.post('/:id/refund', validate(fullRefundSchema, 'json'), async (c) => {
   const tenant = c.get('tenant')
   const authUser = c.get('user')
   const { id } = c.req.param()
-  const body = getValidated<typeof refundSchema>(c, 'json')!
+  const body = getValidated<typeof fullRefundSchema>(c, 'json')!
   try {
     const result = await db.transaction(async (tx) => {
-      const rows = await tx.execute(sql`
-        select id, sale_number, status, total, payment_method, tax_amount from pos_sales
-        where id = ${id} and tenant_id = ${tenant.tenantId}
-        for update
-      `)
-      const sale = (rows as unknown as Array<Record<string, unknown>>)[0] as
-        | { id: string; sale_number: string; status: string; total: string; payment_method: string; tax_amount: string }
-        | undefined
-      if (!sale) throw new StockError(404, 'POS sale not found')
-      if (sale.status !== 'posted') throw new StockError(409, `Penjualan berstatus ${sale.status} tidak dapat direfund`)
-
+      const sale = await loadRefundSale(tx, tenant.tenantId, id)
       const lines = await tx.select().from(posSaleLines)
         .where(and(eq(posSaleLines.posSaleId, id), eq(posSaleLines.tenantId, tenant.tenantId)))
-      const payments = await tx.select().from(posSalePayments)
-        .where(and(eq(posSalePayments.posSaleId, id), eq(posSalePayments.tenantId, tenant.tenantId)))
-      const effectivePayments = payments.length > 0
-        ? payments.map((pay) => ({ method: pay.method as PaymentMethod, amountCents: toCents(pay.amount) }))
-        : [{ method: sale.payment_method as PaymentMethod, amountCents: toCents(sale.total) }]
-
-      let cogsReversedCents = 0n
-      for (const line of lines) {
-        await applyStockMovement(tx, tenant.tenantId, {
-          itemId: line.catalogItemId,
-          delta: line.quantity,
-          locationId: line.locationId ?? undefined,
-          movementType: 'in_refund',
-          performedBy: authUser.id,
-          notes: `Refund POS ${sale.sale_number}`,
-        })
-        const [item] = await tx.select({ isTrackInventory: catalogItems.isTrackInventory })
-          .from(catalogItems)
-          .where(and(eq(catalogItems.id, line.catalogItemId), eq(catalogItems.tenantId, tenant.tenantId)))
-          .limit(1)
-        if (item?.isTrackInventory) cogsReversedCents += lineAmountCents(line.quantity, String(line.unitCost))
-      }
-
-      const totalCents = toCents(sale.total)
-      if (totalCents > 0n) {
-        const cogsAccountId = cogsReversedCents > 0n ? await resolveCogsAccountId(tx, tenant.tenantId) : null
-        const hasNonCash = effectivePayments.some((pay) => pay.method !== 'cash')
-        const bankAccountId = hasNonCash ? await resolveAccountIdByCode(tx, tenant.tenantId, '1001') : null
-        await postJournalEntry(tx, tenant.tenantId, authUser.id, {
-          entryDate: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date()),
-          sourceType: 'pos_sale_refund',
-          sourceId: sale.id,
-          sourceNumber: sale.sale_number,
-          memo: `Refund POS ${sale.sale_number}${body.reason ? ` — ${body.reason}` : ''}`,
-          lines: [
-            ...(totalCents - toCents(sale.tax_amount ?? '0.00') > 0n ? [{ accountType: 'revenue' as const, debitCents: totalCents - toCents(sale.tax_amount ?? '0.00'), description: `Refund POS ${sale.sale_number}` }] : []),
-            ...(toCents(sale.tax_amount ?? '0.00') > 0n ? [{ accountType: 'tax_payable' as const, debitCents: toCents(sale.tax_amount ?? '0.00'), description: `Refund PPN POS ${sale.sale_number}` }] : []),
-            ...effectivePayments.filter((pay) => pay.amountCents > 0n).map((pay) => pay.method === 'cash'
-              ? { accountType: 'cash' as const, creditCents: pay.amountCents, description: `Refund POS ${sale.sale_number} · tunai` }
-              : { accountId: bankAccountId as string, creditCents: pay.amountCents, description: `Refund POS ${sale.sale_number} · ${pay.method}` }),
-            ...(cogsReversedCents > 0n
-              ? [
-                  { accountType: 'inventory' as const, debitCents: cogsReversedCents, description: `Refund HPP POS ${sale.sale_number}` },
-                  { accountId: cogsAccountId as string, creditCents: cogsReversedCents, description: `Refund HPP POS ${sale.sale_number}` },
-                ]
-              : []),
-          ],
-        })
-      }
-
-      const [updated] = await tx.update(posSales)
-        .set({ status: 'refunded' })
-        .where(eq(posSales.id, sale.id))
-        .returning()
-
-      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
-        action: 'pos_sale.refund', module: 'procurement', recordId: sale.id,
-        oldValues: { status: 'posted', total: sale.total },
-        newValues: { status: 'refunded', reason: body.reason ?? null, lines: lines.length },
-      }, auditMeta(c))
-      return { posSale: updated }
+      const refundLines = lines
+        .filter((line) => line.refundedQuantity < line.quantity)
+        .map((line) => ({ line, alreadyRefundedNetCents: toCents(String(line.refundedAmount ?? '0.00')), quantity: line.quantity - line.refundedQuantity }))
+      const allocs = await originalPayments(tx, tenant.tenantId, sale)
+      // Grand refund penuh = sisa grand yang belum direfund.
+      const remainingGrand = toCents(sale.total) - toCents(sale.refunded_amount ?? '0.00')
+      const paymentsAlloc = proratePayments(allocs, remainingGrand, toCents(sale.total))
+      return executeRefund(tx, tenant.tenantId, authUser.id, sale, refundLines, paymentsAlloc, body.reason, auditMeta(c))
     })
     return c.json(result)
   } catch (err) {
@@ -575,12 +692,79 @@ posSalesRouter.post('/:id/refund', validate(refundSchema, 'json'), async (c) => 
 })
 
 /**
- * Jadikan Invoice (tombol Invoice ala Odoo): sale posted dengan
- * pelanggan diterbitkan menjadi invoice draft Finance. Harga POS
- * dianggap nilai final (sudah bersih diskon baris) — invoice membawa
- * nominal yang sama tanpa markup pajak tambahan; pajak POS tetap
- * di luar scope V1 (keputusan Q2). Sale hanya bisa dikonversi sekali.
+ * Refund parsial per baris (ala Odoo Refund + keypad qty): hanya
+ * baris & kuantitas terpilih yang kembali; jurnal prorata.
  */
+posSalesRouter.post('/:id/refund-lines', validate(refundLinesSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id } = c.req.param()
+  const body = getValidated<typeof refundLinesSchema>(c, 'json')!
+  try {
+    const result = await db.transaction(async (tx) => {
+      const sale = await loadRefundSale(tx, tenant.tenantId, id)
+      const lineRows = await tx.execute(sql`
+        select id from pos_sale_lines where pos_sale_id = ${id} and tenant_id = ${tenant.tenantId} for update
+      `)
+      void lineRows
+      const lines = await tx.select().from(posSaleLines)
+        .where(and(eq(posSaleLines.posSaleId, id), eq(posSaleLines.tenantId, tenant.tenantId)))
+      const byId = new Map(lines.map((l) => [l.id, l]))
+      const refundLines: Array<{ line: typeof posSaleLines.$inferSelect; alreadyRefundedNetCents: bigint; quantity: number }> = []
+      const seen = new Set<string>()
+      for (const input of body.lines) {
+        if (seen.has(input.lineId)) throw new StockError(400, 'Baris refund duplikat')
+        seen.add(input.lineId)
+        const line = byId.get(input.lineId)
+        if (!line) throw new StockError(404, 'Baris penjualan tidak ditemukan')
+        const remaining = line.quantity - line.refundedQuantity
+        if (input.quantity > remaining) {
+          throw new StockError(400, `Qty refund ${line.itemName || line.id} melebihi sisa ${remaining}`)
+        }
+        refundLines.push({ line, alreadyRefundedNetCents: toCents(String(line.refundedAmount ?? '0.00')), quantity: input.quantity })
+      }
+
+      const saleTotalCents = toCents(sale.total)
+      const saleTaxCents = toCents(sale.tax_amount ?? '0.00')
+      const saleNetCents = saleTotalCents - saleTaxCents
+      let incrementalNet = 0n
+      for (const e of refundLines) {
+        const lineNetFull = lineAmountCents(e.line.quantity, String(e.line.unitPrice)) - toCents(String(e.line.discountAmount ?? '0.00'))
+        const cumulative = divRoundHalfUp(lineNetFull * BigInt(e.line.refundedQuantity + e.quantity), BigInt(e.line.quantity))
+        incrementalNet += cumulative - e.alreadyRefundedNetCents
+      }
+      const alreadyTax = toCents(sale.refunded_tax_amount ?? '0.00')
+      const cumulativeNetAll = refundLines.reduce((a, e) => a + e.alreadyRefundedNetCents, 0n) + incrementalNet
+      // Basis prorata pajak memakai total neto kumulatif semua baris:
+      const allRefundedNetSoFar = lines.reduce((a, l) => a + toCents(String(l.refundedAmount ?? '0.00')), 0n)
+      const cumulativeTaxTarget = saleNetCents > 0n
+        ? divRoundHalfUp(saleTaxCents * (allRefundedNetSoFar + incrementalNet), saleNetCents)
+        : 0n
+      void cumulativeNetAll
+      const taxRefund = cumulativeTaxTarget > alreadyTax ? cumulativeTaxTarget - alreadyTax : 0n
+      const grandRefund = incrementalNet + taxRefund
+
+      let paymentsAlloc: RefundAlloc[]
+      if (body.payments) {
+        paymentsAlloc = body.payments.map((pay) => ({ method: pay.method as string, amountCents: toCents(pay.amount) }))
+        const sum = paymentsAlloc.reduce((a, pay) => a + pay.amountCents, 0n)
+        if (sum !== grandRefund) {
+          throw new StockError(400, `Jumlah pembayaran refund (${fromCents(sum)}) harus sama dengan total refund (${fromCents(grandRefund)})`)
+        }
+      } else {
+        const allocs = await originalPayments(tx, tenant.tenantId, sale)
+        paymentsAlloc = proratePayments(allocs, grandRefund, saleTotalCents)
+      }
+      return executeRefund(tx, tenant.tenantId, authUser.id, sale, refundLines, paymentsAlloc, body.reason, auditMeta(c))
+    })
+    return c.json(result)
+  } catch (err) {
+    if (err instanceof StockError) return c.json({ error: err.message }, err.status)
+    if (err instanceof JournalPostingError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
+})
+
 posSalesRouter.post('/:id/invoice', async (c) => {
   const tenant = c.get('tenant')
   const authUser = c.get('user')

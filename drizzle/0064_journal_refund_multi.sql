@@ -1,0 +1,2 @@
+DROP INDEX "journal_entries_source_uq";--> statement-breakpoint
+CREATE UNIQUE INDEX "journal_entries_source_uq" ON "journal_entries" USING btree ("tenant_id","source_type","source_id") WHERE "journal_entries"."reversal_of_id" is null and "journal_entries"."source_type" <> 'pos_sale_refund';

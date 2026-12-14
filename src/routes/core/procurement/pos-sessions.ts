@@ -407,7 +407,7 @@ posSessionsRouter.get('/:id/closing-preview', async (c) => {
   `)
   const t = (totals as unknown as Array<Record<string, unknown>>)[0] ?? {}
   const byMethod = await db.execute(sql`
-    select method as payment_method, count(*)::int as count, coalesce(sum(amount), 0) as total from (
+    select method as payment_method, count(*) filter (where amount > 0)::int as count, coalesce(sum(amount), 0) as total from (
       select p.method as method, p.amount as amount
       from pos_sale_payments p
       join pos_sales s on s.id = p.pos_sale_id

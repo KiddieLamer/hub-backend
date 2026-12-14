@@ -320,6 +320,53 @@ describe.skipIf(!hasDb)('POS payments + discount + refund integration', () => {
     else expect([403, 404]).toContain(otherTables.status)
   }, 90000)
 
+  it('refund parsial per baris: prorata neto+pajak, stok kembali bertahap, status partially_refunded lalu refunded, over-refund 400', async () => {
+    const before = await req('GET', `/api/catalog/items/${itemId}`)
+    const stockBefore = before.json.item.stockQuantity as number
+
+    // PPN masih aktif dari test konfigurasi: 4 x 25000 = 100000 + 11000 = 111000.
+    const sale = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 4 }],
+      payments: [{ method: 'cash', amount: '111000.00' }],
+    })
+    expect(sale.status).toBe(201)
+    const saleId = sale.json.posSale.id
+    const lineId = (await req('GET', `/api/pos-sales/${saleId}`)).json.lines[0].id
+
+    const over = await req('POST', `/api/pos-sales/${saleId}/refund-lines`, {
+      lines: [{ lineId, quantity: 99 }],
+    })
+    expect(over.status).toBe(400)
+
+    const partial = await req('POST', `/api/pos-sales/${saleId}/refund-lines`, {
+      lines: [{ lineId, quantity: 1 }],
+    })
+    expect(partial.status).toBe(200)
+    expect(partial.json.refundGrandTotal).toBe('27750.00')
+    expect(partial.json.refundNetTotal).toBe('25000.00')
+    expect(partial.json.refundTaxTotal).toBe('2750.00')
+    expect(partial.json.posSale.status).toBe('partially_refunded')
+    expect(partial.json.posSale.refundedAmount).toBe('27750.00')
+
+    const midStock = await req('GET', `/api/catalog/items/${itemId}`)
+    expect(midStock.json.item.stockQuantity).toBe(stockBefore - 3)
+
+    const rest = await req('POST', `/api/pos-sales/${saleId}/refund-lines`, {
+      lines: [{ lineId, quantity: 3 }],
+    })
+    expect(rest.status).toBe(200)
+    expect(rest.json.posSale.status).toBe('refunded')
+    expect(rest.json.posSale.refundedAmount).toBe('111000.00')
+
+    const endStock = await req('GET', `/api/catalog/items/${itemId}`)
+    expect(endStock.json.item.stockQuantity).toBe(stockBefore)
+
+    const again = await req('POST', `/api/pos-sales/${saleId}/refund-lines`, {
+      lines: [{ lineId, quantity: 1 }],
+    })
+    expect(again.status).toBe(409)
+  }, 90000)
+
   it('multi-store: toko dibuat, register ditempel, penjualan bertag toko, laporan per toko mengelompokkan omzet', async () => {
     const created = await req('POST', '/api/pos-sessions/stores', { name: 'Toko B' })
     expect(created.status).toBe(201)

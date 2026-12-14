@@ -27,6 +27,8 @@ export const posSales = pgTable('pos_sales', {
   total: decimal('total', { precision: 15, scale: 2 }).default('0.00').notNull(),
   taxAmount: decimal('tax_amount', { precision: 15, scale: 2 }).default('0.00').notNull(),
   taxRate: decimal('tax_rate', { precision: 5, scale: 2 }),
+  refundedAmount: decimal('refunded_amount', { precision: 15, scale: 2 }).default('0.00').notNull(),
+  refundedTaxAmount: decimal('refunded_tax_amount', { precision: 15, scale: 2 }).default('0.00').notNull(),
   tableId: uuid('table_id').references(() => posTables.id, { onDelete: 'set null' }),
   storeId: uuid('store_id').references(() => posStores.id, { onDelete: 'set null' }),
   status: varchar('status', { length: 20 }).default('posted').notNull(),
@@ -54,6 +56,8 @@ export const posSaleLines = pgTable('pos_sale_lines', {
   discountPct: integer('discount_pct').default(0).notNull(),
   discountAmount: decimal('discount_amount', { precision: 15, scale: 2 }).default('0.00').notNull(),
   note: varchar('note', { length: 500 }).default('').notNull(),
+  refundedQuantity: integer('refunded_quantity').default(0).notNull(),
+  refundedAmount: decimal('refunded_amount', { precision: 15, scale: 2 }).default('0.00').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 })
 

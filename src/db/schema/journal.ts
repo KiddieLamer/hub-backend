@@ -45,9 +45,11 @@ export const journalEntries = pgTable('journal_entries', {
 }, (table) => ({
   numberUq: unique('journal_entries_tenant_number_unique').on(table.tenantId, table.journalNumber),
   // Satu entri non-reversal per peristiwa sumber (idempotensi posting).
+  // Pengecualian pos_sale_refund: refund parsial boleh berkali-kali
+  // per penjualan (baris sale dikunci FOR UPDATE sebagai penjaga).
   sourceUq: uniqueIndex('journal_entries_source_uq')
     .on(table.tenantId, table.sourceType, table.sourceId)
-    .where(sql`${table.reversalOfId} is null`),
+    .where(sql`${table.reversalOfId} is null and ${table.sourceType} <> 'pos_sale_refund'`),
   // Satu reversal per entri asal.
   reversalUq: uniqueIndex('journal_entries_reversal_uq')
     .on(table.tenantId, table.reversalOfId)
