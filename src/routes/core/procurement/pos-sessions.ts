@@ -479,6 +479,7 @@ posSessionsRouter.patch('/bookings/:id', async (c) => {
 // ── Kasir bergantian (multi-employee): daftar kasir, PIN, verifikasi ──
 posSessionsRouter.get('/cashiers', async (c) => {
   const tenant = c.get('tenant')
+  const authUser = c.get('user')
   const rows = await db.select({
     userId: users.id, fullName: users.fullName, email: users.email, avatarUrl: users.avatarUrl,
     hasPin: sql<boolean>`${users.posPinHash} is not null`,
@@ -486,6 +487,15 @@ posSessionsRouter.get('/cashiers', async (c) => {
     .innerJoin(users, eq(users.id, tenantMembers.userId))
     .where(eq(tenantMembers.tenantId, tenant.tenantId))
     .orderBy(users.fullName)
+  // User login (platform admin) selalu bisa jadi kasir dirinya sendiri
+  // walau bukan anggota tenant.
+  if (!rows.some((r) => r.userId === authUser.id)) {
+    const [meRow] = await db.select({
+      userId: users.id, fullName: users.fullName, email: users.email, avatarUrl: users.avatarUrl,
+      hasPin: sql<boolean>`${users.posPinHash} is not null`,
+    }).from(users).where(eq(users.id, authUser.id)).limit(1)
+    if (meRow) rows.unshift(meRow)
+  }
   return c.json({ cashiers: rows, total: rows.length })
 })
 
@@ -502,9 +512,12 @@ const verifyPinSchema = z.object({ userId: z.string().uuid(), pin: z.string().re
 posSessionsRouter.post('/cashier-verify', validate(verifyPinSchema, 'json'), async (c) => {
   const tenant = c.get('tenant')
   const body = getValidated<typeof verifyPinSchema>(c, 'json')!
-  const [member] = await db.select().from(tenantMembers)
-    .where(and(eq(tenantMembers.tenantId, tenant.tenantId), eq(tenantMembers.userId, body.userId))).limit(1)
-  if (!member) return c.json({ error: 'Karyawan bukan anggota tenant ini' }, 404)
+  const authUser = c.get('user')
+  if (body.userId !== authUser.id) {
+    const [member] = await db.select().from(tenantMembers)
+      .where(and(eq(tenantMembers.tenantId, tenant.tenantId), eq(tenantMembers.userId, body.userId))).limit(1)
+    if (!member) return c.json({ error: 'Karyawan bukan anggota tenant ini' }, 404)
+  }
   const [user] = await db.select({ posPinHash: users.posPinHash, fullName: users.fullName }).from(users)
     .where(eq(users.id, body.userId)).limit(1)
   if (!user?.posPinHash) return c.json({ verified: true, requiresPin: false })
