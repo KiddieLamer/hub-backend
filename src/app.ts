@@ -37,6 +37,7 @@ import departmentBudgetsRouter from './routes/core/finance/department-budgets'
 import invoicesRouter from './routes/core/finance/invoices'
 import { vendorBillsRouter } from './routes/core/finance/vendor-bills'
 import { paymentTermsRouter } from './routes/core/finance/payment-terms'
+import { loansRouter } from './routes/core/finance/loans'
 import { fiscalPositionsRouter } from './routes/core/finance/fiscal-positions'
 import { accountsRouter, journalEntriesRouter } from './routes/core/finance/journal'
 import { reportsRouter } from './routes/core/finance/reports'
@@ -158,6 +159,7 @@ app.route('/api/finance/department-budgets', departmentBudgetsRouter)
 app.route('/api/finance/invoices', invoicesRouter)
 app.route('/api/finance/vendor-bills', vendorBillsRouter)
 app.route('/api/finance/payment-terms', paymentTermsRouter)
+app.route('/api/finance/loans', loansRouter)
 app.route('/api/finance/fiscal-positions', fiscalPositionsRouter)
 app.route('/api/finance/accounts', accountsRouter)
 app.route('/api/finance/journal-entries', journalEntriesRouter)

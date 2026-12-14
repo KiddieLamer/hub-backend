@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { eq, and, desc, isNull, sql } from 'drizzle-orm'
 import { db } from '../../../db'
-import { bankStatements, bankStatementLines, accounts, journalEntries } from '../../../db/schema'
+import { bankStatements, bankStatementLines, accounts, journalEntries, reconciliationModels } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
@@ -11,7 +11,7 @@ import { validate, getValidated } from '../../../middleware/validate'
 import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { recordAuditTx } from '../../../lib/audit'
 import { toCents, fromCents } from '../../../lib/money'
-import { ensureDefaultAccounts, postJournalEntry, findEntryBySource, reverseJournalEntry } from '../../../lib/journal'
+import { ensureDefaultAccounts, postJournalEntry, findEntryBySource, reverseJournalEntry, JournalPostingError } from '../../../lib/journal'
 import { parseStatementCsv, StatementCsvError } from '../../../lib/bank-statement-csv'
 
 type Variables = AuthVariables & TenantVariables
@@ -205,6 +205,164 @@ bankStatementsRouter.get('/', async (c) => {
     out.push({ ...row, lineCount: lines.length, totalAmount: fromCents(total) })
   }
   return c.json({ statements: out, total: out.length })
+})
+
+// ── Model rekonsiliasi ──
+const recoModelSchema = z.object({
+  name: z.string().min(1).max(255),
+  matchText: z.string().max(255).nullable().optional(),
+  matchAmount: z.string().regex(/^\d+(\.\d{1,2})?$/).nullable().optional(),
+  accountId: z.string().uuid(),
+})
+
+bankStatementsRouter.get('/reconciliation-models', async (c) => {
+  const tenant = c.get('tenant')
+  const rows = await db.select().from(reconciliationModels)
+    .where(and(eq(reconciliationModels.tenantId, tenant.tenantId), eq(reconciliationModels.isActive, true)))
+    .orderBy(reconciliationModels.name)
+  return c.json({ models: rows, total: rows.length })
+})
+
+bankStatementsRouter.post('/reconciliation-models', validate(recoModelSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const body = getValidated<typeof recoModelSchema>(c, 'json')!
+  const [account] = await db.select().from(accounts)
+    .where(and(eq(accounts.id, body.accountId), eq(accounts.tenantId, tenant.tenantId))).limit(1)
+  if (!account) return c.json({ error: 'Account not found in this tenant' }, 404)
+  const [row] = await db.insert(reconciliationModels).values({
+    tenantId: tenant.tenantId, name: body.name.trim(),
+    matchText: body.matchText ?? null, matchAmount: body.matchAmount ?? null, accountId: body.accountId,
+  }).returning()
+  return c.json({ model: row }, 201)
+})
+
+bankStatementsRouter.patch('/reconciliation-models/:id', async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
+  const body = (await c.req.json().catch(() => ({}))) as { name?: string; matchText?: string | null; matchAmount?: string | null; accountId?: string; isActive?: boolean }
+  const [existing] = await db.select().from(reconciliationModels)
+    .where(and(eq(reconciliationModels.id, id), eq(reconciliationModels.tenantId, tenant.tenantId))).limit(1)
+  if (!existing) return c.json({ error: 'Reconciliation model not found' }, 404)
+  const [updated] = await db.update(reconciliationModels).set({
+    ...(body.name !== undefined ? { name: String(body.name).slice(0, 255) } : {}),
+    ...(body.matchText !== undefined ? { matchText: body.matchText } : {}),
+    ...(body.matchAmount !== undefined ? { matchAmount: body.matchAmount } : {}),
+    ...(body.accountId !== undefined ? { accountId: body.accountId } : {}),
+    ...(body.isActive !== undefined ? { isActive: Boolean(body.isActive) } : {}),
+    updatedAt: new Date(),
+  }).where(eq(reconciliationModels.id, id)).returning()
+  return c.json({ model: updated })
+})
+
+bankStatementsRouter.delete('/reconciliation-models/:id', async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
+  const [existing] = await db.select().from(reconciliationModels)
+    .where(and(eq(reconciliationModels.id, id), eq(reconciliationModels.tenantId, tenant.tenantId))).limit(1)
+  if (!existing) return c.json({ error: 'Reconciliation model not found' }, 404)
+  await db.update(reconciliationModels).set({ isActive: false, updatedAt: new Date() }).where(eq(reconciliationModels.id, id))
+  return c.json({ message: 'Reconciliation model deactivated' })
+})
+
+const applyModelSchema = z.object({ modelId: z.string().uuid() })
+bankStatementsRouter.post('/:id/lines/:lineId/apply-model', validate(applyModelSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id, lineId } = c.req.param()
+  const body = getValidated<typeof applyModelSchema>(c, 'json')!
+  try {
+    const entry = await db.transaction(async (tx) => {
+      const [model] = await tx.select().from(reconciliationModels)
+        .where(and(eq(reconciliationModels.id, body.modelId), eq(reconciliationModels.tenantId, tenant.tenantId), eq(reconciliationModels.isActive, true))).limit(1)
+      if (!model) throw new JournalPostingError(400, 'Reconciliation model not found')
+      const lineRows = await tx.execute(sql`
+        select id, amount, line_date, journal_entry_id from bank_statement_lines
+        where id = ${lineId} and statement_id = ${id} and tenant_id = ${tenant.tenantId}
+        for update
+      `)
+      const line = (lineRows as unknown as Array<Record<string, unknown>>)[0] as { id: string; amount: string; line_date: string; journal_entry_id: string | null } | undefined
+      if (!line) throw new JournalPostingError(400, 'Bank statement line not found')
+      if (line.journal_entry_id) {
+        await reverseJournalEntry(tx, tenant.tenantId, authUser.id, {
+          originalEntryId: line.journal_entry_id as string,
+          sourceType: 'bank_statement_reclassify',
+          sourceId: line.id,
+          memo: `Reklasifikasi model ${model.name}`,
+          entryDate: String(line.line_date).slice(0, 10),
+        })
+      }
+      const amountCents = toCents(line.amount)
+      if (amountCents === 0n) throw new JournalPostingError(400, 'Nominal line nol tidak dapat diterapkan model')
+      const cashId = await cashAccountId(tx, tenant.tenantId)
+      const absCents = amountCents < 0n ? -amountCents : amountCents
+      const created = await postJournalEntry(tx, tenant.tenantId, authUser.id, {
+        entryDate: String(line.line_date).slice(0, 10),
+        sourceType: 'bank_statement_model',
+        sourceId: line.id,
+        memo: `Rekonsiliasi model ${model.name}`,
+        lines: amountCents > 0n
+          ? [
+              { accountType: 'cash' as const, debitCents: absCents, description: `Model ${model.name}` },
+              { accountId: model.accountId, creditCents: absCents, description: `Model ${model.name}` },
+            ]
+          : [
+              { accountId: model.accountId, debitCents: absCents, description: `Model ${model.name}` },
+              { accountType: 'cash' as const, creditCents: absCents, description: `Model ${model.name}` },
+            ],
+      })
+      await tx.update(bankStatementLines).set({
+        journalEntryId: created.id, matchedAt: new Date(), matchedBy: authUser.id,
+      }).where(eq(bankStatementLines.id, line.id))
+      void cashId
+      return created
+    })
+    return c.json({ journalEntry: entry }, 201)
+  } catch (err) {
+    if (err instanceof JournalPostingError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
+})
+
+const internalTransferSchema = z.object({
+  fromAccountId: z.string().uuid(),
+  toAccountId: z.string().uuid(),
+  amount: z.string().regex(/^\d+(\.\d{1,2})?$/),
+  date: z.string().optional(),
+  memo: z.string().max(500).optional(),
+})
+
+bankStatementsRouter.post('/internal-transfer', validate(internalTransferSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof internalTransferSchema>(c, 'json')!
+  if (body.fromAccountId === body.toAccountId) return c.json({ error: 'Akun asal dan tujuan harus berbeda' }, 400)
+  try {
+    const entry = await db.transaction(async (tx) => {
+      for (const accId of [body.fromAccountId, body.toAccountId]) {
+        const [acc] = await tx.select().from(accounts)
+          .where(and(eq(accounts.id, accId), eq(accounts.tenantId, tenant.tenantId))).limit(1)
+        if (!acc) throw new JournalPostingError(400, 'Account not found in this tenant')
+        if (acc.type !== 'cash') throw new JournalPostingError(400, 'Internal transfer hanya antar akun kas/bank')
+      }
+      const amountCents = toCents(body.amount)
+      if (amountCents <= 0n) throw new JournalPostingError(400, 'Nominal transfer harus lebih besar dari 0')
+      const { randomUUID } = await import('node:crypto')
+      return postJournalEntry(tx, tenant.tenantId, authUser.id, {
+        entryDate: (body.date ? new Date(body.date) : new Date()).toISOString().slice(0, 10),
+        sourceType: 'bank_internal_transfer',
+        sourceId: randomUUID(),
+        memo: body.memo ? `Transfer internal — ${body.memo}` : 'Transfer internal antar rekening',
+        lines: [
+          { accountId: body.toAccountId, debitCents: amountCents, description: 'Transfer masuk' },
+          { accountId: body.fromAccountId, creditCents: amountCents, description: 'Transfer keluar' },
+        ],
+      })
+    })
+    return c.json({ journalEntry: entry }, 201)
+  } catch (err) {
+    if (err instanceof JournalPostingError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
 })
 
 bankStatementsRouter.get('/:id', async (c) => {
@@ -456,7 +614,19 @@ bankStatementsRouter.get('/:id/lines/:lineId/suggestions', async (c) => {
     limit 10
   `)
 
+  const models = await db.select().from(reconciliationModels)
+    .where(and(eq(reconciliationModels.tenantId, tenant.tenantId), eq(reconciliationModels.isActive, true)))
+  const modelSuggestions = models.filter((m) => {
+    const textOk = !m.matchText || String(line.description ?? '').toLowerCase().includes(m.matchText.toLowerCase())
+    const amtOk = !m.matchAmount || toCents(String(m.matchAmount)) === abs
+    return textOk && amtOk
+  }).map((m) => ({
+    modelId: m.id, modelName: m.name, accountId: m.accountId,
+    matchText: m.matchText, matchAmount: m.matchAmount != null ? String(m.matchAmount) : null,
+  }))
+
   return c.json({
+    modelSuggestions,
     suggestions: (rows as unknown as Array<Record<string, unknown>>).map((r) => ({
       journalEntryId: String(r.id),
       journalNumber: String(r.journal_number),

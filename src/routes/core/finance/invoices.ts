@@ -954,6 +954,40 @@ invoicesRouter.post('/:id/credit-note', validate(creditNoteSchema, 'json'), asyn
   }
 })
 
+const sendReminderSchema = z.object({ email: z.string().email().max(255).optional() })
+
+invoicesRouter.post('/:id/send-reminder', validate(sendReminderSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id } = c.req.param()
+  const body = getValidated<typeof sendReminderSchema>(c, 'json')!
+  const { mailerConfigured, sendMail } = await import('../../../lib/mailer')
+  if (!mailerConfigured()) return c.json({ error: 'SMTP belum dikonfigurasi di server (SMTP_HOST/MAIL_FROM)' }, 503)
+  const [invoice] = await db.select().from(invoices)
+    .where(and(eq(invoices.id, id), eq(invoices.tenantId, tenant.tenantId), isNull(invoices.deletedAt))).limit(1)
+  if (!invoice) return c.json({ error: 'Invoice not found' }, 404)
+  let email = body.email ?? null
+  if (!email) {
+    const [client] = await db.select({ picEmail: clients.picEmail, billingEmail: clients.billingEmail }).from(clients)
+      .where(eq(clients.id, invoice.clientId)).limit(1)
+    email = client?.billingEmail ?? client?.picEmail ?? null
+  }
+  if (!email) return c.json({ error: 'Email pelanggan tidak tersedia — isi field email' }, 400)
+  const remaining = toCents(invoice.grandTotal) - toCents(invoice.creditedAmount) - toCents(invoice.amountPaid)
+  if (remaining <= 0n) return c.json({ error: 'Invoice sudah lunas, tidak ada yang ditagih' }, 409)
+  try {
+    const sent = await sendMail({
+      to: email,
+      subject: `Pengingat pembayaran ${invoice.invoiceNumber}`,
+      text: `Yth. Pelanggan,\n\nInvoice ${invoice.invoiceNumber} sebesar ${fromCents(remaining)} (sisa dari total ${invoice.grandTotal}) jatuh tempo ${String(invoice.dueDate).slice(0, 10)}. Mohon segera melakukan pembayaran.\n\nTerima kasih.`,
+    })
+    await recordAudit(c, tenant.tenantId, { action: 'invoice.send_reminder', module: 'finance', recordId: invoice.id, newValues: { email, messageId: sent.messageId } })
+    return c.json({ sent: true, messageId: sent.messageId, email })
+  } catch (err) {
+    return c.json({ error: `Gagal mengirim pengingat: ${(err as Error).message}` }, 502)
+  }
+})
+
 const batchPaySchema = z.object({
   invoiceIds: z.array(z.string().uuid()).min(1).max(100),
   amount: z.union([z.number().finite(), z.string().min(1)]).optional(),

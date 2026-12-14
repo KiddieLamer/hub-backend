@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { and, eq, isNull, sql } from 'drizzle-orm'
 import { db } from '../../../db'
-import { accounts, analyticAccounts, clients, tenants, vendors, taxPayments } from '../../../db/schema'
+import { accounts, analyticAccounts, clients, tenants, vendors, taxPayments, vendorBills } from '../../../db/schema'
 import { postJournalEntry, ensureDefaultAccounts, JournalPostingError } from '../../../lib/journal'
 import { recordAudit } from '../../../lib/audit'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
@@ -1088,4 +1088,66 @@ reportsRouter.post('/tax-payments', validate(taxPaymentSchema, 'json'), async (c
     if (err instanceof JournalPostingError) return c.json({ error: err.message }, err.status)
     throw err
   }
+})
+
+/** Follow-up: daftar tunggakan jatuh tempo untuk ditagih/dibayar. */
+reportsRouter.get('/follow-up', async (c) => {
+  const tenant = c.get('tenant')
+  const asOf = c.req.query('asOf') ?? new Date().toISOString().slice(0, 10)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(asOf)) return c.json({ error: 'Parameter asOf harus YYYY-MM-DD' }, 400)
+
+  const invRows = await db.execute(sql`
+    select i.id, i.invoice_number, i.due_date, i.client_id, cl.name as client_name,
+           cl.pic_email, cl.pic_phone, cl.billing_email,
+           (i.grand_total - i.credited_amount - coalesce((select sum(amount + discount_amount) from payments_received p where p.invoice_id = i.id and p.voided_at is null), 0)) as remaining
+    from invoices i
+    left join clients cl on cl.id = i.client_id
+    where i.tenant_id = ${tenant.tenantId} and i.invoice_type = 'invoice'
+      and i.status in ('sent', 'partially_paid', 'overdue')
+      and i.due_date < ${asOf}
+      and i.deleted_at is null
+    order by i.due_date asc
+  `)
+  const billRows = await db.execute(sql`
+    select b.id, b.bill_number, b.due_date, b.vendor_id, v.company_name as vendor_name,
+           (b.grand_total - b.withholding_amount - b.amount_paid) as remaining
+    from vendor_bills b
+    left join vendors v on v.id = b.vendor_id
+    where b.tenant_id = ${tenant.tenantId}
+      and b.status in ('posted', 'partially_paid')
+      and b.due_date < ${asOf}
+      and b.deleted_at is null
+    order by b.due_date asc
+  `)
+  const asOfMs = new Date(`${asOf}T00:00:00Z`).getTime()
+  const daysOverdue = (due: string) => Math.max(0, Math.floor((asOfMs - new Date(`${due.slice(0, 10)}T00:00:00Z`).getTime()) / 86400000))
+  const invoices = (invRows as unknown as Array<Record<string, unknown>>)
+    .filter((r) => toCents(String(r.remaining)) > 0n)
+    .map((r) => ({
+      id: String(r.id), invoiceNumber: String(r.invoice_number), dueDate: String(r.due_date).slice(0, 10),
+      clientId: r.client_id != null ? String(r.client_id) : null,
+      clientName: r.client_name != null ? String(r.client_name) : null,
+      email: (r.billing_email as string | null) ?? (r.pic_email as string | null) ?? null,
+      phone: (r.pic_phone as string | null) ?? null,
+      remaining: String(r.remaining),
+      daysOverdue: daysOverdue(String(r.due_date)),
+    }))
+  const bills = (billRows as unknown as Array<Record<string, unknown>>)
+    .filter((r) => toCents(String(r.remaining)) > 0n)
+    .map((r) => ({
+      id: String(r.id), billNumber: String(r.bill_number), dueDate: String(r.due_date).slice(0, 10),
+      vendorId: String(r.vendor_id), vendorName: r.vendor_name != null ? String(r.vendor_name) : null,
+      remaining: String(r.remaining),
+      daysOverdue: daysOverdue(String(r.due_date)),
+    }))
+  return c.json({
+    asOf,
+    invoices,
+    bills,
+    totals: {
+      invoicesRemaining: fromCents(invoices.reduce((a, i) => a + toCents(i.remaining), 0n)),
+      billsRemaining: fromCents(bills.reduce((a, b) => a + toCents(b.remaining), 0n)),
+      count: invoices.length + bills.length,
+    },
+  })
 })
