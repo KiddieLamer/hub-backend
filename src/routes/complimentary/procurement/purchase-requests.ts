@@ -256,6 +256,7 @@ purchaseRequestsRouter.post('/:id/submit', async (c) => {
 // Approve/Reject PR — RACI: parent chain; amount ≥ threshold escalates to owner.
 purchaseRequestsRouter.post(
   '/:id/approve',
+  validate(approveSchema, 'json'),
   requireApprover(async (c) => {
     const tenant = c.get('tenant') as { tenantId: string }
     const { id } = c.req.param()

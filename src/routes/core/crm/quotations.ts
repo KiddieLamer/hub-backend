@@ -109,12 +109,22 @@ async function quotationWithItems(id: string) {
   deliveryCount = pickingRows.length
   void seenPickings
 
+  const catalogIds = [...new Set(items.map((i) => i.catalogItemId).filter(Boolean) as string[])]
+  const trackedByItem = new Map<string, boolean>()
+  if (catalogIds.length > 0) {
+    const catRows = await db.select({ id: catalogItems.id, isTrackInventory: catalogItems.isTrackInventory })
+      .from(catalogItems)
+      .where(and(inArray(catalogItems.id, catalogIds), eq(catalogItems.tenantId, quotation.tenantId)))
+    for (const r of catRows) trackedByItem.set(r.id, r.isTrackInventory)
+  }
+
   return {
     ...quotation,
     invoiceStatus: invoiceStatusOf(quotation),
     deliveryCount,
     items: items.map((item) => ({
       ...item,
+      isTrackInventory: item.catalogItemId ? (trackedByItem.get(item.catalogItemId) ?? false) : false,
       deliveredQuantity: item.catalogItemId
         ? String(deliveredByItem.get(item.catalogItemId) ?? 0)
         : '0',
