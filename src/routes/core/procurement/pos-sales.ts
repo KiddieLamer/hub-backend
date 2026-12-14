@@ -8,7 +8,8 @@ import { tenantMiddleware, type TenantVariables } from '../../../middleware/tena
 import { validate, getValidated } from '../../../middleware/validate'
 import { platformScopeGuard } from '../../../lib/platform-scope'
 import { applyStockMovement, consumeReservation, StockError } from '../../../lib/stock'
-import { stockReservations, posSales, posSaleLines, posSalePayments, posSessions, clients, catalogItems, invoices, invoiceItems, posConfigs, posTables, posStores, posPricelists, posPricelistItems, financeTaxCodes, tenants, users, stockLots, customerAccountEntries, loyaltyEntries, posGiftcards, posTableBookings } from '../../../db/schema'
+import { stockReservations, posSales, posSaleLines, posSalePayments, posSessions, clients, catalogItems, invoices, invoiceItems, posConfigs, posTables, posStores, posPricelists, posPricelistItems, financeTaxCodes, tenants, users, stockLots, customerAccountEntries, loyaltyEntries, posGiftcards, posTableBookings, stockPickings, stockPickingMoves, tenantMembers } from '../../../db/schema'
+import { mailerConfigured, sendMail } from '../../../lib/mailer'
 import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { postJournalEntry, ensureDefaultAccounts, JournalPostingError } from '../../../lib/journal'
 import { fromCents, toCents, lineAmountCents, divRoundHalfUp } from '../../../lib/money'
@@ -53,6 +54,8 @@ const checkoutSchema = z.object({
   })).min(1).max(8).optional(),
   loyaltyRedeemPoints: z.number().int().min(0).max(1000000).optional(),
   tipAmount: z.string().regex(/^\d+(\.\d{1,2})?$/).optional(),
+  shipLaterDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  cashierId: z.string().uuid().nullable().optional(),
   clientId: z.string().uuid().nullable().optional(),
   sessionId: z.string().uuid().nullable().optional(),
 })
@@ -310,6 +313,19 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
         for (const pi of plItems) pricelistPrices.set(pi.catalogItemId, String(pi.price))
       }
 
+      if (body.shipLaterDate) {
+        if (!posCfg.enableShipLater) throw new StockError(400, 'Ship later tidak aktif di pengaturan POS')
+        if (!body.clientId) throw new StockError(400, 'Ship later membutuhkan pelanggan terpilih')
+        if (body.items.some((i) => i.reservationId)) throw new StockError(400, 'Ship later tidak dapat memakai reservasi')
+      }
+      let soldByUserId = authUser.id
+      if (body.cashierId) {
+        const [member] = await tx.select().from(tenantMembers)
+          .where(and(eq(tenantMembers.tenantId, tenant.tenantId), eq(tenantMembers.userId, body.cashierId))).limit(1)
+        if (!member) throw new StockError(400, 'Kasir bukan anggota tenant ini')
+        soldByUserId = body.cashierId
+      }
+
       const saleNumber = await nextDocumentNumber(tx, tenant.tenantId, 'pos_sale', new Date())
       const headerMethod: string = body.payments && body.payments.length > 1
         ? 'split'
@@ -319,7 +335,7 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
         saleNumber,
         clientId: body.clientId ?? null,
         sessionId,
-        soldBy: authUser.id,
+        soldBy: soldByUserId,
         paymentMethod: headerMethod,
         note: body.note ?? '',
         tableId: body.tableId ?? null,
@@ -363,12 +379,14 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
           : 0n
         const lineTotal = grossCents - discountCents
         revenueCents += lineTotal
-        if (item.is_track_inventory) {
+        if (item.is_track_inventory && !body.shipLaterDate) {
           cogsCents += lineAmountCents(entry.quantity, String(item.cost_price))
         }
 
-        let movementId: string
-        if (entry.reservationId) {
+        let movementId: string | null = null
+        if (body.shipLaterDate) {
+          movementId = null
+        } else if (entry.reservationId) {
           // Konsumsi reservasi: item dan kuantitas checkout harus sama persis.
           const [reservation] = await tx
             .select()
@@ -414,7 +432,9 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
         // Baris reservasi dilewati (sudah dialokasikan jalur reservasi).
         let serialNumbers: string[] = []
         let lotAllocations: LotAlloc[] = []
-        if (!entry.reservationId && item.is_track_inventory) {
+        if (body.shipLaterDate) {
+          serialNumbers = entry.serialNumbers
+        } else if (!entry.reservationId && item.is_track_inventory) {
           if (item.track_serial) {
             if (entry.serialNumbers.length > 0 && entry.serialNumbers.length !== entry.quantity) {
               throw new StockError(400, `Item ${item.name} terlacak serial: isi ${entry.quantity} nomor seri`)
@@ -483,6 +503,7 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
           orderDiscountAmount: fromCents(orderDiscountCents),
           pricelistId: resolvedPricelistId,
           tipAmount: fromCents(tipCents),
+          shipLaterDate: body.shipLaterDate ?? null,
         })
         .where(eq(posSales.id, sale.id))
 
@@ -536,6 +557,30 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
         })
       }
 
+      if (body.shipLaterDate) {
+        const pickingNumber = await nextDocumentNumber(tx, tenant.tenantId, 'stock_picking', new Date())
+        const [picking] = await tx.insert(stockPickings).values({
+          tenantId: tenant.tenantId,
+          pickingNumber,
+          type: 'delivery',
+          origin: saleNumber,
+          partnerId: body.clientId ?? null,
+          scheduledDate: body.shipLaterDate,
+          createdBy: authUser.id,
+        }).returning()
+        for (const entry of aggregated.values()) {
+          await tx.insert(stockPickingMoves).values({
+            tenantId: tenant.tenantId,
+            pickingId: picking.id,
+            catalogItemId: entry.catalogItemId,
+            sourceLocationId: entry.locationId ?? null,
+            quantityDemand: entry.quantity,
+            lotCode: null,
+            serialNumbers: entry.serialNumbers,
+          })
+        }
+      }
+
       // Jurnal penjualan (P2-c): Dr per metode pembayaran (tunai ke akun
       // kas, lainnya ke 1001 Kas & Bank) / Cr Pendapatan sebesar total;
       // relief HPP hanya untuk item terlacak. Total nol (semua harga 0
@@ -583,6 +628,7 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
           id: sale.id, saleNumber, total: fromCents(grandCents), subtotal: fromCents(revenueCents),
           taxAmount: fromCents(taxCents), taxRate: effectiveTaxRate, tableId: body.tableId ?? null,
           orderDiscountPct, orderDiscountAmount: fromCents(orderDiscountCents), pricelistId: resolvedPricelistId, tipAmount: fromCents(tipCents),
+          shipLaterDate: body.shipLaterDate ?? null, cashierId: soldByUserId,
           storeId: posCfg.storeId ?? sessionStoreId,
           paymentMethod: headerMethod, note: body.note ?? '',
           payments: paymentRows.map((pay) => ({ method: pay.method, amount: fromCents(pay.amountCents) })),
@@ -876,6 +922,41 @@ posSalesRouter.get('/preparation', async (c) => {
   return c.json({ orders: withLines, total: withLines.length })
 })
 
+
+const sendReceiptSchema = z.object({ email: z.string().email().max(255) })
+
+/** Kirim struk by email (ala Odoo Send by Email); tanpa SMTP → 503 jujur. */
+posSalesRouter.post('/:id/send-receipt', validate(sendReceiptSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id } = c.req.param()
+  const body = getValidated<typeof sendReceiptSchema>(c, 'json')!
+  if (!mailerConfigured()) return c.json({ error: 'SMTP belum dikonfigurasi di server (SMTP_HOST/MAIL_FROM)' }, 503)
+  const [sale] = await db.select().from(posSales)
+    .where(and(eq(posSales.id, id), eq(posSales.tenantId, tenant.tenantId))).limit(1)
+  if (!sale) return c.json({ error: 'POS sale not found' }, 404)
+  const lines = await db.select().from(posSaleLines).where(eq(posSaleLines.posSaleId, id))
+  const payments = await db.select().from(posSalePayments).where(eq(posSalePayments.posSaleId, id))
+  const linesText = lines.map((l) => {
+    const net = Number(l.unitPrice) * l.quantity - Number(l.discountAmount ?? 0)
+    return `${l.itemName || 'Item'} x${l.quantity} = ${net.toFixed(2)}${l.note ? ` (${l.note})` : ''}`
+  }).join('\n')
+  const text = [
+    `Struk Penjualan ${sale.saleNumber}`,
+    sale.note ? `Catatan: ${sale.note}` : '',
+    '',
+    linesText,
+    '',
+    `Total: ${sale.total}`,
+    payments.filter((p) => Number(p.amount) > 0).map((p) => `${p.method}: ${p.amount}`).join('\n'),
+  ].filter(Boolean).join('\n')
+  try {
+    const sent = await sendMail({ to: body.email, subject: `Struk ${sale.saleNumber}`, text })
+    return c.json({ sent: true, messageId: sent.messageId })
+  } catch (e) {
+    return c.json({ error: `Gagal mengirim email: ${(e as Error).message}` }, 502)
+  }
+})
 
 posSalesRouter.get('/:id', async (c) => {
   const tenant = c.get('tenant')

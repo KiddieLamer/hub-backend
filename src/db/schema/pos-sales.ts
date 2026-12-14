@@ -1,4 +1,4 @@
-import { pgTable, uuid, varchar, integer, decimal, timestamp, unique, jsonb } from 'drizzle-orm/pg-core'
+import { pgTable, uuid, varchar, integer, decimal, timestamp, unique, jsonb, date } from 'drizzle-orm/pg-core'
 import { tenants } from './tenants'
 import { clients } from './clients'
 import { users } from './users'
@@ -37,6 +37,7 @@ export const posSales = pgTable('pos_sales', {
   kitchenStage: varchar('kitchen_stage', { length: 30 }).default('').notNull(),
   nextCourse: integer('next_course').default(1).notNull(),
   tipAmount: decimal('tip_amount', { precision: 15, scale: 2 }).default('0.00').notNull(),
+  shipLaterDate: date('ship_later_date'),
   status: varchar('status', { length: 20 }).default('posted').notNull(),
   soldAt: timestamp('sold_at').defaultNow().notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),

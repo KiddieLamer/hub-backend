@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { eq, and, desc, sql } from 'drizzle-orm'
 import { db } from '../../../db'
-import { posSessions, posConfigs, posSales, posCashMovements, posTables, posStores, posPricelists, posPricelistItems, posGiftcards, financeTaxCodes, tenants, catalogItems, posTableBookings } from '../../../db/schema'
+import { posSessions, posConfigs, posSales, posCashMovements, posTables, posStores, posPricelists, posPricelistItems, posGiftcards, financeTaxCodes, tenants, catalogItems, posTableBookings, users, tenantMembers } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
@@ -12,6 +12,7 @@ import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { postJournalEntry, ensureDefaultAccounts, JournalPostingError } from '../../../lib/journal'
 import { fromCents, toCents } from '../../../lib/money'
 import { recordAuditTx } from '../../../lib/audit'
+import { hashPassword, comparePassword } from '../../../lib/password'
 
 type Variables = AuthVariables & TenantVariables
 
@@ -475,6 +476,43 @@ posSessionsRouter.patch('/bookings/:id', async (c) => {
   return c.json({ booking: updated })
 })
 
+// ── Kasir bergantian (multi-employee): daftar kasir, PIN, verifikasi ──
+posSessionsRouter.get('/cashiers', async (c) => {
+  const tenant = c.get('tenant')
+  const rows = await db.select({
+    userId: users.id, fullName: users.fullName, email: users.email, avatarUrl: users.avatarUrl,
+    hasPin: sql<boolean>`${users.posPinHash} is not null`,
+  }).from(tenantMembers)
+    .innerJoin(users, eq(users.id, tenantMembers.userId))
+    .where(eq(tenantMembers.tenantId, tenant.tenantId))
+    .orderBy(users.fullName)
+  return c.json({ cashiers: rows, total: rows.length })
+})
+
+const setPinSchema = z.object({ pin: z.string().regex(/^\d{4,8}$/) })
+posSessionsRouter.post('/cashier-set-pin', validate(setPinSchema, 'json'), async (c) => {
+  const authUser = c.get('user')
+  const body = getValidated<typeof setPinSchema>(c, 'json')!
+  const hash = await hashPassword(body.pin)
+  await db.update(users).set({ posPinHash: hash, updatedAt: new Date() }).where(eq(users.id, authUser.id))
+  return c.json({ message: 'PIN kasir disimpan' })
+})
+
+const verifyPinSchema = z.object({ userId: z.string().uuid(), pin: z.string().regex(/^\d{4,8}$/) })
+posSessionsRouter.post('/cashier-verify', validate(verifyPinSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const body = getValidated<typeof verifyPinSchema>(c, 'json')!
+  const [member] = await db.select().from(tenantMembers)
+    .where(and(eq(tenantMembers.tenantId, tenant.tenantId), eq(tenantMembers.userId, body.userId))).limit(1)
+  if (!member) return c.json({ error: 'Karyawan bukan anggota tenant ini' }, 404)
+  const [user] = await db.select({ posPinHash: users.posPinHash, fullName: users.fullName }).from(users)
+    .where(eq(users.id, body.userId)).limit(1)
+  if (!user?.posPinHash) return c.json({ verified: true, requiresPin: false })
+  const ok = await comparePassword(body.pin, user.posPinHash)
+  if (!ok) return c.json({ error: 'PIN salah' }, 401)
+  return c.json({ verified: true, requiresPin: true, fullName: user.fullName })
+})
+
 // ── Pengaturan POS per-tenant (PPN opsional, jenis usaha, floor plan) ──
 const posConfigSchema = z.object({
   storeId: z.string().uuid().nullable().optional(),
@@ -485,6 +523,9 @@ const posConfigSchema = z.object({
   enableTips: z.boolean().optional(),
   enablePreparation: z.boolean().optional(),
   selfOrderEnabled: z.boolean().optional(),
+  enableShipLater: z.boolean().optional(),
+  receiptHeader: z.string().max(500).optional(),
+  receiptFooter: z.string().max(500).optional(),
   taxEnabled: z.boolean().optional(),
   taxRate: z.string().regex(/^\d{1,3}(\.\d{1,2})?$/).nullable().optional(),
   businessType: z.enum(['retail', 'restaurant']).optional(),
@@ -522,6 +563,9 @@ posSessionsRouter.patch('/config', validate(posConfigSchema, 'json'), async (c) 
         ...(body.enableTips !== undefined ? { enableTips: body.enableTips } : {}),
         ...(body.enablePreparation !== undefined ? { enablePreparation: body.enablePreparation } : {}),
         ...(body.selfOrderEnabled !== undefined ? { selfOrderEnabled: body.selfOrderEnabled } : {}),
+        ...(body.enableShipLater !== undefined ? { enableShipLater: body.enableShipLater } : {}),
+        ...(body.receiptHeader !== undefined ? { receiptHeader: body.receiptHeader } : {}),
+        ...(body.receiptFooter !== undefined ? { receiptFooter: body.receiptFooter } : {}),
         ...(body.taxRate !== undefined ? { taxRate: body.taxRate } : {}),
         ...(body.businessType !== undefined ? { businessType: body.businessType } : {}),
         // Floor plan hanya untuk resto; retail selalu mematikannya.

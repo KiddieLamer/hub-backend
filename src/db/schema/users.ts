@@ -11,6 +11,7 @@ export const users = pgTable('users', {
 
   // 2. Keamanan & Auth
   passwordHash: text('password_hash').notNull(),
+  posPinHash: varchar('pos_pin_hash', { length: 255 }),
   emailVerifiedAt: timestamp('email_verified_at'),
   phoneVerifiedAt: timestamp('phone_verified_at'),
   twoFactorSecret: text('two_factor_secret'),

@@ -716,6 +716,78 @@ describe.skipIf(!hasDb)('POS payments + discount + refund integration', () => {
     expect(prep2.json.orders.length).toBeGreaterThanOrEqual(2)
   }, 120000)
 
+  it('operasional: barcode katalog, ship later membuat picking terjadwal tanpa potong stok, PIN kasir + soldBy kasir pengganti, email struk', async () => {
+    const { eq, and } = await import('drizzle-orm')
+
+    const barcoded = await req('POST', '/api/catalog/items', {
+      itemCode: 'POS-BAR-1', name: 'Barang Barcode', type: 'item', price: 10000, costPrice: 7000,
+      unit: 'pcs', isTrackInventory: true, stockQuantity: 5, barcode: 'BAR-001',
+    })
+    expect(barcoded.status).toBe(201)
+    expect(barcoded.json.item.barcode).toBe('BAR-001')
+
+    const noClient = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      payments: [{ method: 'cash', amount: '25000.00' }],
+      shipLaterDate: '2026-12-20',
+    })
+    // Ship later masih mati di config → 400 (gate config atau client).
+    expect(noClient.status).toBe(400)
+
+    const enabled = await req('PATCH', '/api/pos-sessions/config', { enableShipLater: true })
+    expect(enabled.status).toBe(200)
+
+    const [client] = await db.insert(schema.clients).values({ tenantId, name: 'Pelanggan Ship Later' }).returning()
+    const stockBefore = (await req('GET', `/api/catalog/items/${itemId}`)).json.item.stockQuantity as number
+    const shipped = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      payments: [{ method: 'cash', amount: '25000.00' }],
+      clientId: client.id,
+      shipLaterDate: '2026-12-20',
+    })
+    expect(shipped.status).toBe(201)
+    expect(shipped.json.posSale.shipLaterDate).toBe('2026-12-20')
+    expect((await req('GET', `/api/catalog/items/${itemId}`)).json.item.stockQuantity).toBe(stockBefore)
+    const [picking] = await db.select().from(schema.stockPickings)
+      .where(and(eq(schema.stockPickings.tenantId, tenantId), eq(schema.stockPickings.origin, shipped.json.posSale.saleNumber)))
+    expect(picking).toBeTruthy()
+    expect(String(picking.scheduledDate).slice(0, 10)).toBe('2026-12-20')
+    expect(picking.type).toBe('delivery')
+
+    const pinSet = await req('POST', '/api/pos-sessions/cashier-set-pin', { pin: '1234' })
+    expect(pinSet.status).toBe(200)
+    const wrong = await req('POST', '/api/pos-sessions/cashier-verify', { userId, pin: '9999' })
+    expect(wrong.status).toBe(401)
+    const right = await req('POST', '/api/pos-sessions/cashier-verify', { userId, pin: '1234' })
+    expect(right.status).toBe(200)
+
+    const [cashier2] = await db.insert(schema.users).values({
+      email: `cashier2-${Date.now().toString(36)}@test.local`, passwordHash: 'x', fullName: 'Kasir Dua',
+      platformRole: null, status: 'active', currentTenantId: tenantId,
+    }).returning()
+    await db.insert(schema.tenantMembers).values({ tenantId, userId: cashier2.id, role: 'member' })
+    const asCashier = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      payments: [{ method: 'cash', amount: '25000.00' }],
+      cashierId: cashier2.id,
+    })
+    expect(asCashier.status).toBe(201)
+    const asDetail = await req('GET', `/api/pos-sales/${asCashier.json.posSale.id}`)
+    expect(asDetail.json.posSale.soldBy).toBe(cashier2.id)
+    expect(asDetail.json.posSale.soldByName).toBe('Kasir Dua')
+
+    const bogusCashier = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      payments: [{ method: 'cash', amount: '25000.00' }],
+      cashierId: '00000000-0000-0000-0000-000000000001',
+    })
+    expect(bogusCashier.status).toBe(400)
+
+    const mail = await req('POST', `/api/pos-sales/${asCashier.json.posSale.id}/send-receipt`, { email: 'tt@test.local' })
+    if (!process.env.SMTP_HOST) expect(mail.status).toBe(503)
+    else expect([200, 502]).toContain(mail.status)
+  }, 120000)
+
   it('isolasi tenant: sale tenant lain tidak terbaca dan tidak bisa direfund (404)', async () => {
     const read = await req('GET', `/api/pos-sales/${splitSaleId}`, undefined, otherTenantId)
     expect(read.status).toBe(404)

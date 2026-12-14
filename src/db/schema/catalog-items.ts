@@ -6,6 +6,7 @@ export const catalogItems = pgTable('catalog_items', {
   id: uuid('id').defaultRandom().primaryKey(),
   tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
   itemCode: varchar('item_code', { length: 100 }).notNull(),
+  barcode: varchar('barcode', { length: 100 }),
   name: varchar('name', { length: 255 }).notNull(),
   type: varchar('type', { length: 50 }).notNull(),
   categoryId: uuid('category_id').references(() => catalogCategories.id, { onDelete: 'set null' }),

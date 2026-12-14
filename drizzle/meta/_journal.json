@@ -484,6 +484,13 @@
       "when": 1797274988858,
       "tag": "0068_v1_pos_restaurant_kitchen",
       "breakpoints": true
+    },
+    {
+      "idx": 69,
+      "version": "7",
+      "when": 1797275572223,
+      "tag": "0069_v1_pos_ops_barcode_pin_ship",
+      "breakpoints": true
     }
   ]
 }

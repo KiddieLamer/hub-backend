@@ -40,6 +40,7 @@ const createItemSchema = z.object({
   minQty: z.number().int().min(0).nullable().optional(),
   maxQty: z.number().int().min(0).nullable().optional(),
   status: z.enum(['active', 'archived']).default('active'),
+  barcode: z.string().max(100).nullable().optional(),
   imageUrl: z.string().optional(),
   images: z.array(z.string()).max(12).optional(),
   locationIds: z.array(z.string().uuid()).optional(),
