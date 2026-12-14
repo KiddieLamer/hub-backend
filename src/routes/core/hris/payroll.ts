@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono'
 import { z } from 'zod'
 import { eq, and, desc, isNull, sql, SQL, count } from 'drizzle-orm'
 import { db } from '../../../db'
-import { payrollProfiles, payrolls, payrollItems, tenantMembers, users, hrContracts } from '../../../db/schema'
+import { payrollProfiles, payrolls, payrollItems, payrollWorkEntries, tenantMembers, users, hrContracts, attendances, leaveRequests, leaveTypes, overtimeRequests } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
@@ -190,6 +190,56 @@ payrollRouter.post('/profile', validate(payrollProfileSchema, 'json'), async (c)
   return c.json({ profile: saved })
 })
 
+/** Resolusi wage Q8: eksplisit > kontrak open > profil. Null bila tidak ada sumber. */
+async function resolveWage(tx: Tx, tenantId: string, userId: string, explicit?: string): Promise<string | null> {
+  if (explicit) return explicit
+  const contract = await tx.query.hrContracts.findFirst({
+    where: and(
+      eq(hrContracts.tenantId, tenantId),
+      eq(hrContracts.userId, userId),
+      eq(hrContracts.status, 'open'),
+      isNull(hrContracts.deletedAt),
+    ),
+    columns: { wageBasic: true },
+  })
+  if (contract) return String(contract.wageBasic)
+  const profile = await tx.query.payrollProfiles.findFirst({
+    where: and(
+      eq(payrollProfiles.tenantId, tenantId),
+      eq(payrollProfiles.userId, userId),
+      isNull(payrollProfiles.deletedAt),
+    ),
+    columns: { basicSalary: true },
+  })
+  return profile ? String(profile.basicSalary) : null
+}
+
+function ymdOf(ms: number): string {
+  const d = new Date(ms)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`
+}
+
+function workingDaysBetween(startYmd: string, endYmd: string): number {
+  const parse = (v: string) => {
+    const [y, m, d] = v.slice(0, 10).split('-').map(Number)
+    return Date.UTC(y, (m || 1) - 1, d || 1)
+  }
+  let ms = parse(startYmd)
+  const end = parse(endYmd)
+  let count = 0
+  while (ms <= end) {
+    const day = new Date(ms).getUTCDay()
+    if (day >= 1 && day <= 5) count += 1
+    ms += 86_400_000
+  }
+  return count
+}
+
+class SkipGenerate extends Error {
+  constructor(message: string) { super(message) }
+}
+
 const createPayrollSchema = z.object({
   periodMonth: z.number().int().min(1).max(12),
   periodYear: z.number().int().min(2000),
@@ -223,31 +273,7 @@ payrollRouter.post('/', validate(createPayrollSchema, 'json'), async (c) => {
 
       // Resolusi wage (Q8): body > kontrak open > profil. Snapshot disimpan
       // ke kolom payroll saat draft dibuat.
-      let basicSalary = body.basicSalary
-      if (!basicSalary) {
-        const contract = await tx.query.hrContracts.findFirst({
-          where: and(
-            eq(hrContracts.tenantId, tenant.tenantId),
-            eq(hrContracts.userId, targetUserId),
-            eq(hrContracts.status, 'open'),
-            isNull(hrContracts.deletedAt),
-          ),
-          columns: { wageBasic: true },
-        })
-        if (contract) {
-          basicSalary = String(contract.wageBasic)
-        } else {
-          const profile = await tx.query.payrollProfiles.findFirst({
-            where: and(
-              eq(payrollProfiles.tenantId, tenant.tenantId),
-              eq(payrollProfiles.userId, targetUserId),
-              isNull(payrollProfiles.deletedAt),
-            ),
-            columns: { basicSalary: true },
-          })
-          if (profile) basicSalary = String(profile.basicSalary)
-        }
-      }
+      const basicSalary = await resolveWage(tx, tenant.tenantId, targetUserId, body.basicSalary)
       if (!basicSalary) {
         throw new PayrollError(400, 'basicSalary wajib diisi atau kontrak open/profil payroll tidak ditemukan')
       }
@@ -284,6 +310,156 @@ payrollRouter.post('/', validate(createPayrollSchema, 'json'), async (c) => {
     }
     throw e
   }
+})
+
+const generatePayrollSchema = z.object({
+  periodMonth: z.number().int().min(1).max(12),
+  periodYear: z.number().int().min(2000),
+  userId: z.string().uuid().optional(),
+})
+
+/**
+ * Generate payslip draft + work entries dari data periode (padanan
+ * Work Entries Odoo): kehadiran dari attendances, cuti disetujui
+ * dari leave_requests (dibelah berbayar/tidak), lembur disetujui
+ * dari overtime_requests. Komponen lembur & potongan cuti tak
+ * berbayar otomatis menjadi item payslip.
+ */
+payrollRouter.post('/generate', validate(generatePayrollSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof generatePayrollSchema>(c, 'json')!
+
+  if (!body.userId && !isPrivileged(c)) {
+    return c.json({ error: 'Hanya admin yang dapat men-generate payroll seluruh karyawan' }, 403)
+  }
+  if (body.userId && body.userId !== authUser.id && !isPrivileged(c)) {
+    return c.json({ error: 'Hanya admin yang dapat membuat payroll untuk karyawan lain' }, 403)
+  }
+
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const periodStart = `${body.periodYear}-${pad(body.periodMonth)}-01`
+  const periodEnd = ymdOf(Date.UTC(body.periodYear, body.periodMonth, 0))
+  const workingDaysInMonth = workingDaysBetween(periodStart, periodEnd)
+
+  let targetIds: string[] = []
+  if (body.userId) {
+    targetIds = [body.userId]
+  } else {
+    const [contractUsers, profileUsers] = await Promise.all([
+      db.select({ userId: hrContracts.userId }).from(hrContracts)
+        .where(and(eq(hrContracts.tenantId, tenant.tenantId), eq(hrContracts.status, 'open'), isNull(hrContracts.deletedAt))),
+      db.select({ userId: payrollProfiles.userId }).from(payrollProfiles)
+        .where(and(eq(payrollProfiles.tenantId, tenant.tenantId), isNull(payrollProfiles.deletedAt))),
+    ])
+    targetIds = [...new Set([...contractUsers, ...profileUsers].map((r) => String(r.userId)))]
+  }
+
+  const created: Array<{ userId: string; payrollId: string; workEntries: number; items: number }> = []
+  const skipped: Array<{ userId: string; reason: string }> = []
+
+  for (const targetUserId of targetIds) {
+    try {
+      const result = await db.transaction(async (tx) => {
+        const member = await tx.query.tenantMembers.findFirst({
+          where: and(eq(tenantMembers.tenantId, tenant.tenantId), eq(tenantMembers.userId, targetUserId)),
+          columns: { userId: true },
+        })
+        if (!member && targetUserId !== authUser.id) throw new SkipGenerate('bukan member tenant')
+
+        const existing = await tx.query.payrolls.findFirst({
+          where: and(eq(payrolls.tenantId, tenant.tenantId), eq(payrolls.userId, targetUserId), eq(payrolls.periodMonth, body.periodMonth), eq(payrolls.periodYear, body.periodYear), isNull(payrolls.deletedAt)),
+          columns: { id: true },
+        })
+        if (existing) throw new SkipGenerate('payroll periode ini sudah ada')
+
+        const basicSalary = await resolveWage(tx, tenant.tenantId, targetUserId)
+        if (!basicSalary) throw new SkipGenerate('tidak ada sumber wage (kontrak open/profil)')
+
+        const [payroll] = await tx.insert(payrolls).values({
+          tenantId: tenant.tenantId, userId: targetUserId,
+          periodMonth: body.periodMonth, periodYear: body.periodYear,
+          basicSalary, totalAllowances: '0.00', totalDeductions: '0.00', netSalary: basicSalary,
+          status: 'draft',
+        }).returning()
+
+        const entries: Array<typeof payrollWorkEntries.$inferInsert> = []
+        const attRows = await tx.select({ d: attendances.attendanceDate }).from(attendances)
+          .where(and(eq(attendances.tenantId, tenant.tenantId), eq(attendances.userId, targetUserId), sql`${attendances.attendanceDate} between ${periodStart} and ${periodEnd}`, sql`${attendances.checkInTime} is not null`, isNull(attendances.deletedAt)))
+        for (const r of attRows) {
+          entries.push({ tenantId: tenant.tenantId, payrollId: payroll.id, userId: targetUserId, workType: 'attendance', workDate: String(r.d).slice(0, 10), durationDays: '1.00', durationHours: '0.00' })
+        }
+
+        const leaveRows = await tx.select({
+          startDate: leaveRequests.startDate, endDate: leaveRequests.endDate, isPaid: leaveTypes.isPaid,
+        }).from(leaveRequests)
+          .innerJoin(leaveTypes, eq(leaveTypes.id, leaveRequests.leaveTypeId))
+          .where(and(eq(leaveRequests.tenantId, tenant.tenantId), eq(leaveRequests.userId, targetUserId), eq(leaveRequests.status, 'approved'), isNull(leaveRequests.deletedAt), sql`${leaveRequests.startDate} <= ${periodEnd}`, sql`${leaveRequests.endDate} >= ${periodStart}`))
+        let unpaidDays = 0
+        for (const lr of leaveRows) {
+          const from = String(lr.startDate).slice(0, 10) < periodStart ? periodStart : String(lr.startDate).slice(0, 10)
+          const to = String(lr.endDate).slice(0, 10) > periodEnd ? periodEnd : String(lr.endDate).slice(0, 10)
+          const days = workingDaysBetween(from, to)
+          if (days <= 0) continue
+          entries.push({ tenantId: tenant.tenantId, payrollId: payroll.id, userId: targetUserId, workType: lr.isPaid ? 'leave_paid' : 'leave_unpaid', workDate: from, durationDays: String(days), durationHours: '0.00' })
+          if (!lr.isPaid) unpaidDays += days
+        }
+
+        const otRows = await tx.select().from(overtimeRequests)
+          .where(and(eq(overtimeRequests.tenantId, tenant.tenantId), eq(overtimeRequests.userId, targetUserId), eq(overtimeRequests.status, 'approved'), sql`${overtimeRequests.overtimeDate} between ${periodStart} and ${periodEnd}`, isNull(overtimeRequests.deletedAt)))
+        const basicCents = toCents(basicSalary)
+        let overtimeCents = 0n
+        let overtimeHours = 0
+        for (const ot of otRows) {
+          const hours = Number(ot.totalHours)
+          overtimeHours += hours
+          const amt = ot.amount != null
+            ? toCents(ot.amount)
+            : BigInt(Math.round((Number(basicCents) / 173) * hours * Number(ot.multiplierRate ?? '1.5')))
+          overtimeCents += amt
+          entries.push({ tenantId: tenant.tenantId, payrollId: payroll.id, userId: targetUserId, workType: 'overtime', workDate: String(ot.overtimeDate).slice(0, 10), durationDays: '0.00', durationHours: String(hours.toFixed(2)), amount: fromCents(amt) })
+        }
+
+        if (entries.length > 0) {
+          await tx.insert(payrollWorkEntries).values(entries)
+        }
+
+        const allowanceCents = overtimeCents
+        let deductionCents = 0n
+        if (unpaidDays > 0 && workingDaysInMonth > 0) {
+          deductionCents = BigInt(Math.round((Number(basicCents) / workingDaysInMonth) * unpaidDays))
+        }
+        const itemsToInsert: Array<typeof payrollItems.$inferInsert> = []
+        if (allowanceCents > 0n) {
+          itemsToInsert.push({ tenantId: tenant.tenantId, payrollId: payroll.id, itemType: 'allowance', itemName: `Lembur (${Number(overtimeHours.toFixed(2))} jam)`, amount: fromCents(allowanceCents) })
+        }
+        if (deductionCents > 0n) {
+          itemsToInsert.push({ tenantId: tenant.tenantId, payrollId: payroll.id, itemType: 'deduction', itemName: 'Potongan cuti tidak berbayar', amount: fromCents(deductionCents) })
+        }
+        if (itemsToInsert.length > 0) {
+          await tx.insert(payrollItems).values(itemsToInsert)
+        }
+
+        const netCents = computeNetCents(basicSalary, fromCents(allowanceCents), fromCents(deductionCents))
+        if (netCents < 0n) throw new SkipGenerate('potongan melebihi gaji')
+        await tx.update(payrolls)
+          .set({ totalAllowances: fromCents(allowanceCents), totalDeductions: fromCents(deductionCents), netSalary: fromCents(netCents) })
+          .where(eq(payrolls.id, payroll.id))
+
+        await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+          action: 'payroll.generate', module: 'hris', recordId: payroll.id,
+          newValues: { userId: targetUserId, periodMonth: body.periodMonth, periodYear: body.periodYear, workEntries: entries.length, items: itemsToInsert.length, netSalary: fromCents(netCents) },
+        }, auditMeta(c))
+        return { userId: targetUserId, payrollId: payroll.id, workEntries: entries.length, items: itemsToInsert.length }
+      })
+      created.push(result)
+    } catch (e) {
+      if (e instanceof SkipGenerate) skipped.push({ userId: targetUserId, reason: e.message })
+      else throw e
+    }
+  }
+
+  return c.json({ created, skipped, periodMonth: body.periodMonth, periodYear: body.periodYear })
 })
 
 const patchPayrollSchema = z.object({
@@ -683,7 +859,12 @@ payrollRouter.get('/:id', async (c) => {
     ),
   })
 
-  return c.json({ payroll, items })
+  const workEntries = await db.query.payrollWorkEntries.findMany({
+    where: and(eq(payrollWorkEntries.payrollId, id), eq(payrollWorkEntries.tenantId, tenant.tenantId)),
+    orderBy: (fields, { asc }) => [asc(fields.workDate)],
+  })
+
+  return c.json({ payroll, items, workEntries })
 })
 
 export default payrollRouter

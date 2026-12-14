@@ -20,6 +20,7 @@ export { overtimeRequests, type OvertimeRequest, type NewOvertimeRequest } from 
 export { payrollProfiles, type PayrollProfile, type NewPayrollProfile } from './payroll-profiles'
 export { payrolls, type Payroll, type NewPayroll } from './payrolls'
 export { payrollItems, type PayrollItem, type NewPayrollItem } from './payroll-items'
+export { payrollWorkEntries, type PayrollWorkEntry, type NewPayrollWorkEntry } from './payroll-work-entries'
 export { assets, type Asset, type NewAsset } from './assets'
 export { assetModels, type AssetModel, type NewAssetModel } from './asset-models'
 export { assetDepreciationLines, type AssetDepreciationLine, type NewAssetDepreciationLine } from './asset-depreciation-lines'

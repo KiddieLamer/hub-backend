@@ -379,6 +379,13 @@
       "when": 1797257381105,
       "tag": "0053_v1_fixed_assets",
       "breakpoints": true
+    },
+    {
+      "idx": 54,
+      "version": "7",
+      "when": 1797258210462,
+      "tag": "0054_v1_payroll_work_entries",
+      "breakpoints": true
     }
   ]
 }
