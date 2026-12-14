@@ -365,6 +365,13 @@
       "when": 1797190784375,
       "tag": "0051_v1_vendor_profile_pics",
       "breakpoints": true
+    },
+    {
+      "idx": 52,
+      "version": "7",
+      "when": 1797246637188,
+      "tag": "0052_v1_leave_allocations",
+      "breakpoints": true
     }
   ]
 }
