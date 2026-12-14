@@ -178,6 +178,73 @@ describe.skipIf(!hasDb)('POS payments + discount + refund integration', () => {
     expect(again.status).toBe(409)
   }, 60000)
 
+  it('price override: harga satuan diubah di bawah harga katalog sah; di atas katalog ditolak 400; note tersimpan', async () => {
+    const tooHigh = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1, unitPriceOverride: '99999.00' }],
+      paymentMethod: 'cash',
+    })
+    expect(tooHigh.status).toBe(400)
+
+    const sale = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1, unitPriceOverride: '20000.00' }],
+      paymentMethod: 'cash',
+      note: 'Uji catatan order',
+    })
+    expect(sale.status).toBe(201)
+    expect(sale.json.posSale.total).toBe('20000.00')
+
+    const detail = await req('GET', `/api/pos-sales/${sale.json.posSale.id}`)
+    expect(detail.json.posSale.note).toBe('Uji catatan order')
+    expect(detail.json.lines[0].unitPrice).toBe('20000.00')
+  }, 60000)
+
+  it('cash in/out: jurnal ke 9101 dan ekspektasi closing berubah sebesar neto movement', async () => {
+    const cin = await req('POST', `/api/pos-sessions/${sessionId}/cash-movements`, {
+      direction: 'in', amount: '10000.00', reason: 'Setor modal laci',
+    })
+    expect(cin.status).toBe(201)
+    const cout = await req('POST', `/api/pos-sessions/${sessionId}/cash-movements`, {
+      direction: 'out', amount: '4000.00', reason: 'Bayar parkir',
+    })
+    expect(cout.status).toBe(201)
+
+    const journal = await journalLinesFor('pos_cash_movement', cin.json.movement.id)
+    expect(journal).toBeTruthy()
+
+    const preview = await req('GET', `/api/pos-sessions/${sessionId}/closing-preview`)
+    expect(preview.status).toBe(200)
+    expect(preview.json.defaultCashDetails.cashInOutNet).toBe('6000.00')
+    // opening 50000 + tunai posted (override sale 20000; split sale sudah refunded) + neto 6000
+    expect(preview.json.defaultCashDetails.expectedCash).toBe('76000.00')
+  }, 60000)
+
+  it('konversi invoice: sale berpelanggan menjadi invoice draft sekali saja', async () => {
+    const [client] = await db.insert(schema.clients).values({ tenantId, name: 'Pelanggan POS Uji' }).returning()
+    const sale = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      paymentMethod: 'cash',
+      clientId: client.id,
+    })
+    expect(sale.status).toBe(201)
+    const saleId = sale.json.posSale.id
+
+    const noClientSale = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      paymentMethod: 'cash',
+    })
+    expect(noClientSale.status).toBe(201)
+    const noClient = await req('POST', `/api/pos-sales/${noClientSale.json.posSale.id}/invoice`)
+    expect(noClient.status).toBe(400)
+
+    const converted = await req('POST', `/api/pos-sales/${saleId}/invoice`)
+    expect(converted.status).toBe(201)
+    expect(converted.json.invoice.grandTotal).toBe('25000.00')
+    expect(converted.json.invoice.status).toBe('draft')
+
+    const again = await req('POST', `/api/pos-sales/${saleId}/invoice`)
+    expect(again.status).toBe(409)
+  }, 60000)
+
   it('isolasi tenant: sale tenant lain tidak terbaca dan tidak bisa direfund (404)', async () => {
     const read = await req('GET', `/api/pos-sales/${splitSaleId}`, undefined, otherTenantId)
     expect(read.status).toBe(404)

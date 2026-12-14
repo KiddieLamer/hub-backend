@@ -48,3 +48,22 @@ export const posSessions = pgTable('pos_sessions', {
 
 export type PosSession = typeof posSessions.$inferSelect
 export type NewPosSession = typeof posSessions.$inferInsert
+
+/**
+ * Cash In/Out laci kas (ala Odoo): uang masuk/keluar di luar penjualan
+ * (mis. bayar vendor kecil, setor modal). Jurnalnya ke akun selisih
+ * kas 9101; closing sesi memasukkannya ke ekspektasi kas.
+ */
+export const posCashMovements = pgTable('pos_cash_movements', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  sessionId: uuid('session_id').references(() => posSessions.id, { onDelete: 'cascade' }).notNull(),
+  direction: varchar('direction', { length: 10 }).notNull(), // in | out
+  amount: decimal('amount', { precision: 15, scale: 2 }).notNull(),
+  reason: varchar('reason', { length: 255 }).notNull(),
+  createdBy: uuid('created_by').references(() => users.id, { onDelete: 'restrict' }).notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+})
+
+export type PosCashMovement = typeof posCashMovements.$inferSelect
+export type NewPosCashMovement = typeof posCashMovements.$inferInsert

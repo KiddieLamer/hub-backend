@@ -33,7 +33,7 @@ export { itemLocationBalances, type ItemLocationBalance, type NewItemLocationBal
 export { stockReservations, type StockReservation, type NewStockReservation } from './stock-reservations'
 export { stockLots, type StockLot, type NewStockLot } from './stock-lots'
 export { posSales, posSaleLines, posSalePayments, type PosSale, type NewPosSale, type PosSaleLine, type NewPosSaleLine, type PosSalePayment, type NewPosSalePayment } from './pos-sales'
-export { posSessions, posConfigs, type PosSession, type NewPosSession, type PosConfig, type NewPosConfig } from './pos-sessions'
+export { posSessions, posConfigs, posCashMovements, type PosSession, type NewPosSession, type PosConfig, type NewPosConfig, type PosCashMovement, type NewPosCashMovement } from './pos-sessions'
 export { hrContracts, type HrContract, type NewHrContract } from './hr-contracts'
 export { stockPickings, stockPickingMoves, type StockPicking, type NewStockPicking, type StockPickingMove, type NewStockPickingMove } from './stock-pickings'
 export { bankStatements, bankStatementLines, type BankStatement, type NewBankStatement, type BankStatementLine, type NewBankStatementLine } from './bank-statements'

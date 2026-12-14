@@ -414,6 +414,13 @@
       "when": 1797265235551,
       "tag": "0058_v1_pos_split_payment",
       "breakpoints": true
+    },
+    {
+      "idx": 59,
+      "version": "7",
+      "when": 1797267844163,
+      "tag": "0059_v1_pos_note_invoice_cashmovements",
+      "breakpoints": true
     }
   ]
 }

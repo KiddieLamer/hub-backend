@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { eq, and, desc, sql } from 'drizzle-orm'
 import { db } from '../../../db'
-import { posSessions, posConfigs, posSales } from '../../../db/schema'
+import { posSessions, posConfigs, posSales, posCashMovements } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
@@ -65,6 +65,15 @@ async function cashSalesTotalCents(tx: Tx, tenantId: string, sessionId: string):
     where s.tenant_id = ${tenantId} and s.session_id = ${sessionId} and s.status = 'posted'
   `)
   return toCents(String((rows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
+}
+
+async function cashMovementsNetCents(tx: Tx, tenantId: string, sessionId: string): Promise<bigint> {
+  const rows = await tx.execute(sql`
+    select coalesce(sum(case when direction = 'in' then amount else -amount end), 0) as net
+    from pos_cash_movements
+    where tenant_id = ${tenantId} and session_id = ${sessionId}
+  `)
+  return toCents(String((rows as unknown as Array<Record<string, unknown>>)[0]?.net ?? '0.00'))
 }
 
 const moneyString = z.string().regex(/^\d+(\.\d{1,2})?$/, 'Nominal harus desimal skala-2')
@@ -216,7 +225,12 @@ posSessionsRouter.get('/:id/closing-preview', async (c) => {
     order by s.sold_at, s.sale_number
     limit 100
   `)
-  const expectedCents = toCents(String(session.openingCash)) + toCents(String(t.total_cash ?? '0.00'))
+  const netMovementsCents = await cashMovementsNetCents(db as unknown as Tx, tenant.tenantId, id)
+  const cashMovementRows = await db.select().from(posCashMovements)
+    .where(and(eq(posCashMovements.tenantId, tenant.tenantId), eq(posCashMovements.sessionId, id)))
+    .orderBy(desc(posCashMovements.createdAt))
+    .limit(50)
+  const expectedCents = toCents(String(session.openingCash)) + toCents(String(t.total_cash ?? '0.00')) + netMovementsCents
 
   return c.json({
     session,
@@ -224,6 +238,11 @@ posSessionsRouter.get('/:id/closing-preview', async (c) => {
     defaultCashDetails: {
       opening: String(session.openingCash),
       paymentAmount: String(t.total_cash ?? '0.00'),
+      cashInOutNet: fromCents(netMovementsCents),
+      cashMovements: cashMovementRows.map((m) => ({
+        id: m.id, direction: m.direction, amount: String(m.amount), reason: m.reason,
+        createdAt: m.createdAt,
+      })),
       expectedCash: fromCents(expectedCents),
       moves: (moves as unknown as Array<Record<string, unknown>>)
         .filter((m) => String(m.amount) !== '0.00' && Number(m.amount) > 0)
@@ -309,7 +328,9 @@ posSessionsRouter.post('/:id/closing', validate(closingSchema, 'json'), async (c
         throw new SessionError(409, `Sesi berstatus ${row.state} tidak dapat ditutup (minta closing dulu)`)
       }
 
-      const expectedCents = toCents(row.openingCash) + await cashSalesTotalCents(tx, tenant.tenantId, id)
+      const expectedCents = toCents(row.openingCash)
+        + await cashSalesTotalCents(tx, tenant.tenantId, id)
+        + await cashMovementsNetCents(tx, tenant.tenantId, id)
       const countedCents = toCents(body.countedCash)
       const differenceCents = countedCents - expectedCents
 
@@ -378,3 +399,95 @@ posSessionsRouter.post('/:id/closing', validate(closingSchema, 'json'), async (c
 })
 
 export default posSessionsRouter
+
+const cashMovementSchema = z.object({
+  direction: z.enum(['in', 'out']),
+  amount: moneyString,
+  reason: z.string().min(1).max(255),
+})
+
+/**
+ * Cash In/Out (ala Odoo): mutasi kas laci di luar penjualan. Masuk:
+ * Dr Kas / Cr Selisih Kas 9101; keluar sebaliknya. Nominal neto
+ * mengubah ekspektasi kas saat closing.
+ */
+posSessionsRouter.post('/:id/cash-movements', validate(cashMovementSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id } = c.req.param()
+  const body = getValidated<typeof cashMovementSchema>(c, 'json')!
+  try {
+    const movement = await db.transaction(async (tx) => {
+      const row = await lockSession(tx, tenant.tenantId, id)
+      if (!row) throw new SessionError(404, 'POS session not found')
+      if (row.state !== 'opened') {
+        throw new SessionError(409, `Sesi berstatus ${row.state} tidak dapat menerima Cash In/Out`)
+      }
+      const amountCents = toCents(body.amount)
+      if (amountCents <= 0n) throw new JournalPostingError(400, 'Nominal Cash In/Out harus lebih besar dari 0')
+
+      const [saved] = await tx.insert(posCashMovements).values({
+        tenantId: tenant.tenantId,
+        sessionId: id,
+        direction: body.direction,
+        amount: fromCents(amountCents),
+        reason: body.reason.trim(),
+        createdBy: authUser.id,
+      }).returning()
+
+      await ensureDefaultAccounts(tx, tenant.tenantId)
+      const accRows = await tx.execute(sql`
+        select id from accounts
+        where tenant_id = ${tenant.tenantId} and code = '9101' and is_active = true
+        limit 1
+      `)
+      const differenceAccountId = (accRows as unknown as Array<Record<string, unknown>>)[0]?.id as string | undefined
+      if (!differenceAccountId) {
+        throw new JournalPostingError(400, 'Akun Selisih Kas POS (9101) tidak ditemukan/aktif')
+      }
+      const label = body.direction === 'in' ? 'Cash In' : 'Cash Out'
+      await postJournalEntry(tx, tenant.tenantId, authUser.id, {
+        entryDate: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date()),
+        sourceType: 'pos_cash_movement',
+        sourceId: saved.id,
+        sourceNumber: row.sessionNumber,
+        memo: `${label} ${row.sessionNumber} — ${body.reason.trim()}`,
+        lines: body.direction === 'in'
+          ? [
+              { accountType: 'cash' as const, debitCents: amountCents, description: `${label} ${row.sessionNumber}` },
+              { accountId: differenceAccountId, creditCents: amountCents, description: body.reason.trim() },
+            ]
+          : [
+              { accountId: differenceAccountId, debitCents: amountCents, description: body.reason.trim() },
+              { accountType: 'cash' as const, creditCents: amountCents, description: `${label} ${row.sessionNumber}` },
+            ],
+      })
+
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_session.cash_movement', module: 'procurement', recordId: saved.id,
+        oldValues: { sessionId: id },
+        newValues: { direction: body.direction, amount: body.amount, reason: body.reason.trim() },
+      }, auditMeta(c))
+      return saved
+    })
+    return c.json({ movement }, 201)
+  } catch (e) {
+    if (e instanceof SessionError) return c.json({ error: e.message }, e.status)
+    if (e instanceof JournalPostingError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
+})
+
+posSessionsRouter.get('/:id/cash-movements', async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
+  const [session] = await db.select().from(posSessions)
+    .where(and(eq(posSessions.id, id), eq(posSessions.tenantId, tenant.tenantId)))
+    .limit(1)
+  if (!session) return c.json({ error: 'POS session not found' }, 404)
+  const rows = await db.select().from(posCashMovements)
+    .where(and(eq(posCashMovements.tenantId, tenant.tenantId), eq(posCashMovements.sessionId, id)))
+    .orderBy(desc(posCashMovements.createdAt))
+    .limit(50)
+  return c.json({ cashMovements: rows, total: rows.length })
+})

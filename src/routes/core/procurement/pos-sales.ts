@@ -8,7 +8,7 @@ import { tenantMiddleware, type TenantVariables } from '../../../middleware/tena
 import { validate, getValidated } from '../../../middleware/validate'
 import { platformScopeGuard } from '../../../lib/platform-scope'
 import { applyStockMovement, consumeReservation, StockError } from '../../../lib/stock'
-import { stockReservations, posSales, posSaleLines, posSalePayments, posSessions, clients, catalogItems } from '../../../db/schema'
+import { stockReservations, posSales, posSaleLines, posSalePayments, posSessions, clients, catalogItems, invoices, invoiceItems } from '../../../db/schema'
 import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { postJournalEntry, ensureDefaultAccounts, JournalPostingError } from '../../../lib/journal'
 import { fromCents, toCents, lineAmountCents } from '../../../lib/money'
@@ -37,7 +37,9 @@ const checkoutSchema = z.object({
     reservationId: z.string().uuid().nullable().optional(),
     locationId: z.string().uuid().nullable().optional(),
     discountPct: z.number().int().min(0).max(100).optional(),
+    unitPriceOverride: z.string().regex(/^\d+(\.\d{1,2})?$/).optional(),
   })).min(1),
+  note: z.string().max(500).optional(),
   paymentMethod: z.enum(paymentMethods).default('cash'),
   payments: z.array(z.object({
     method: z.enum(paymentMethods),
@@ -82,14 +84,15 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
   const body = getValidated<typeof checkoutSchema>(c, 'json')!
 
   // Gabungkan baris duplikat per item+reservasi+lokasi+diskon sebelum mutasi.
-  type Agg = { catalogItemId: string; quantity: number; reservationId: string | null; locationId: string | null; discountPct: number }
+  type Agg = { catalogItemId: string; quantity: number; reservationId: string | null; locationId: string | null; discountPct: number; unitPriceOverride: string | null }
   const aggregated = new Map<string, Agg>()
   for (const item of body.items) {
     const discountPct = item.discountPct ?? 0
-    const key = `${item.catalogItemId}|${item.reservationId ?? ''}|${item.locationId ?? ''}|${discountPct}`
+    const unitPriceOverride = item.unitPriceOverride ?? null
+    const key = `${item.catalogItemId}|${item.reservationId ?? ''}|${item.locationId ?? ''}|${discountPct}|${unitPriceOverride ?? ''}`
     const prev = aggregated.get(key)
     if (prev) prev.quantity += item.quantity
-    else aggregated.set(key, { catalogItemId: item.catalogItemId, quantity: item.quantity, reservationId: item.reservationId ?? null, locationId: item.locationId ?? null, discountPct })
+    else aggregated.set(key, { catalogItemId: item.catalogItemId, quantity: item.quantity, reservationId: item.reservationId ?? null, locationId: item.locationId ?? null, discountPct, unitPriceOverride })
   }
 
   try {
@@ -138,6 +141,7 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
         sessionId,
         soldBy: authUser.id,
         paymentMethod: headerMethod,
+        note: body.note ?? '',
         total: '0.00',
       }).returning()
 
@@ -157,7 +161,18 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
           | undefined
         if (!item) throw new StockError(404, 'Catalog item not found')
 
-        const grossCents = lineAmountCents(entry.quantity, String(item.price))
+        // Ubah harga kasir (ala Odoo Price): override hanya boleh <= harga
+        // master; snapshot harga efektif disimpan di unitPrice baris.
+        let effectiveUnitPrice = String(item.price)
+        if (entry.unitPriceOverride !== null) {
+          const overrideCents = toCents(entry.unitPriceOverride)
+          if (overrideCents <= 0n) throw new StockError(400, 'Harga override harus lebih besar dari 0')
+          if (overrideCents > toCents(String(item.price))) {
+            throw new StockError(400, `Harga override (${fromCents(overrideCents)}) tidak boleh melebihi harga katalog (${item.price})`)
+          }
+          effectiveUnitPrice = fromCents(overrideCents)
+        }
+        const grossCents = lineAmountCents(entry.quantity, effectiveUnitPrice)
         // Diskon baris (% integer): dibulatkan half-up ke sen terdekat.
         const discountCents = entry.discountPct > 0
           ? (grossCents * BigInt(entry.discountPct) + 50n) / 100n
@@ -218,7 +233,7 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
           reservationId: entry.reservationId,
           stockMovementId: movementId,
           quantity: entry.quantity,
-          unitPrice: String(item.price),
+          unitPrice: effectiveUnitPrice,
           unitCost: String(item.cost_price),
           itemName: String(item.name ?? ''),
           discountPct: entry.discountPct,
@@ -281,7 +296,7 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
 
       return {
         posSale: {
-          id: sale.id, saleNumber, total: fromCents(revenueCents), paymentMethod: headerMethod,
+          id: sale.id, saleNumber, total: fromCents(revenueCents), paymentMethod: headerMethod, note: body.note ?? '',
           payments: paymentRows.map((pay) => ({ method: pay.method, amount: fromCents(pay.amountCents) })),
         },
         movements,
@@ -413,6 +428,93 @@ posSalesRouter.post('/:id/refund', validate(refundSchema, 'json'), async (c) => 
       return { posSale: updated }
     })
     return c.json(result)
+  } catch (err) {
+    if (err instanceof StockError) return c.json({ error: err.message }, err.status)
+    if (err instanceof JournalPostingError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
+})
+
+/**
+ * Jadikan Invoice (tombol Invoice ala Odoo): sale posted dengan
+ * pelanggan diterbitkan menjadi invoice draft Finance. Harga POS
+ * dianggap nilai final (sudah bersih diskon baris) — invoice membawa
+ * nominal yang sama tanpa markup pajak tambahan; pajak POS tetap
+ * di luar scope V1 (keputusan Q2). Sale hanya bisa dikonversi sekali.
+ */
+posSalesRouter.post('/:id/invoice', async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id } = c.req.param()
+  try {
+    const result = await db.transaction(async (tx) => {
+      const rows = await tx.execute(sql`
+        select id, sale_number, status, total, client_id, invoice_id from pos_sales
+        where id = ${id} and tenant_id = ${tenant.tenantId}
+        for update
+      `)
+      const sale = (rows as unknown as Array<Record<string, unknown>>)[0] as
+        | { id: string; sale_number: string; status: string; total: string; client_id: string | null; invoice_id: string | null }
+        | undefined
+      if (!sale) throw new StockError(404, 'POS sale not found')
+      if (sale.status !== 'posted') throw new StockError(409, `Penjualan berstatus ${sale.status} tidak dapat dijadikan invoice`)
+      if (!sale.client_id) throw new StockError(400, 'Pasang pelanggan pada penjualan terlebih dahulu')
+      if (sale.invoice_id) throw new StockError(409, 'Penjualan ini sudah dijadikan invoice')
+
+      const lines = await tx.select().from(posSaleLines)
+        .where(and(eq(posSaleLines.posSaleId, id), eq(posSaleLines.tenantId, tenant.tenantId)))
+      if (lines.length === 0) throw new StockError(400, 'Penjualan tidak memiliki baris')
+
+      const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date())
+      const due = new Date(`${today}T00:00:00Z`)
+      due.setUTCDate(due.getUTCDate() + 30)
+      const dueDate = due.toISOString().slice(0, 10)
+      const totalCents = toCents(sale.total)
+      const invoiceNumber = await nextDocumentNumber(tx, tenant.tenantId, 'invoice')
+
+      const [inv] = await tx.insert(invoices).values({
+        tenantId: tenant.tenantId,
+        invoiceNumber,
+        clientId: sale.client_id,
+        createdBy: authUser.id,
+        issueDate: today,
+        dueDate,
+        status: 'draft',
+        subtotal: fromCents(totalCents),
+        taxRate: '0.00',
+        taxAmount: '0.00',
+        discountAmount: '0.00',
+        grandTotal: fromCents(totalCents),
+        notes: `Dari POS ${sale.sale_number}`,
+      }).returning()
+
+      await tx.insert(invoiceItems).values(lines.map((line) => {
+        const amountCents = lineAmountCents(line.quantity, String(line.unitPrice)) - toCents(String(line.discountAmount ?? '0.00'))
+        return {
+          tenantId: tenant.tenantId,
+          invoiceId: inv.id,
+          catalogItemId: line.catalogItemId,
+          itemName: line.itemName || 'Item POS',
+          description: null,
+          quantity: String(line.quantity),
+          unitPrice: String(line.unitPrice),
+          amount: fromCents(amountCents),
+          taxCodeId: null,
+          taxCodeSnapshot: null,
+          taxRateSnapshot: '0.00',
+          taxAmount: '0.00',
+        }
+      }))
+
+      await tx.update(posSales).set({ invoiceId: inv.id }).where(eq(posSales.id, sale.id))
+
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_sale.invoice_create', module: 'procurement', recordId: sale.id,
+        newValues: { invoiceId: inv.id, invoiceNumber: inv.invoiceNumber, grandTotal: inv.grandTotal },
+      }, auditMeta(c))
+      return { invoice: inv }
+    })
+    return c.json(result, 201)
   } catch (err) {
     if (err instanceof StockError) return c.json({ error: err.message }, err.status)
     if (err instanceof JournalPostingError) return c.json({ error: err.message }, err.status)

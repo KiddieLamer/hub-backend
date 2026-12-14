@@ -22,6 +22,8 @@ export const posSales = pgTable('pos_sales', {
   soldBy: uuid('sold_by').references(() => users.id, { onDelete: 'restrict' }).notNull(),
   sessionId: uuid('session_id').references(() => posSessions.id, { onDelete: 'set null' }),
   paymentMethod: varchar('payment_method', { length: 30 }).default('cash').notNull(),
+  note: varchar('note', { length: 500 }).default('').notNull(),
+  invoiceId: uuid('invoice_id'),
   total: decimal('total', { precision: 15, scale: 2 }).default('0.00').notNull(),
   status: varchar('status', { length: 20 }).default('posted').notNull(),
   soldAt: timestamp('sold_at').defaultNow().notNull(),
