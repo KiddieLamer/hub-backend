@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { eq, and, desc, isNull, sql } from 'drizzle-orm'
+import { eq, and, desc, isNull, asc, sql } from 'drizzle-orm'
 import { db } from '../../../db'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
@@ -8,7 +8,7 @@ import { tenantMiddleware, type TenantVariables } from '../../../middleware/tena
 import { validate, getValidated } from '../../../middleware/validate'
 import { platformScopeGuard } from '../../../lib/platform-scope'
 import { applyStockMovement, consumeReservation, StockError } from '../../../lib/stock'
-import { stockReservations, posSales, posSaleLines, posSalePayments, posSessions, clients, catalogItems, invoices, invoiceItems, posConfigs, posTables, posStores, financeTaxCodes, tenants, users } from '../../../db/schema'
+import { stockReservations, posSales, posSaleLines, posSalePayments, posSessions, clients, catalogItems, invoices, invoiceItems, posConfigs, posTables, posStores, financeTaxCodes, tenants, users, stockLots } from '../../../db/schema'
 import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { postJournalEntry, ensureDefaultAccounts, JournalPostingError } from '../../../lib/journal'
 import { fromCents, toCents, lineAmountCents, divRoundHalfUp } from '../../../lib/money'
@@ -39,6 +39,7 @@ const checkoutSchema = z.object({
     discountPct: z.number().int().min(0).max(100).optional(),
     unitPriceOverride: z.string().regex(/^\d+(\.\d{1,2})?$/).optional(),
     note: z.string().max(500).optional(),
+    serialNumbers: z.array(z.string().min(1).max(100)).max(1000).optional(),
   })).min(1),
   note: z.string().max(500).optional(),
   tableId: z.string().uuid().nullable().optional(),
@@ -88,6 +89,47 @@ async function resolveEffectiveTaxRate(tx: Tx, tenantId: string, cfg: { taxRate:
   return '11.00'
 }
 
+type LotAlloc = { lotId: string; lotCode: string; quantity: number }
+
+/** Konsumsi serial spesifik dari stock_lots (satu baris per unit). */
+async function consumeSerialLots(tx: Tx, tenantId: string, itemId: string, serials: string[]): Promise<LotAlloc[]> {
+  const allocs: LotAlloc[] = []
+  for (const sn of serials) {
+    const rows = await tx.execute(sql`
+      select id, quantity from stock_lots
+      where tenant_id = ${tenantId} and item_id = ${itemId} and serial_number = ${sn}
+      for update
+    `)
+    const lot = (rows as unknown as Array<Record<string, unknown>>)[0] as { id: string; quantity: number } | undefined
+    if (!lot || Number(lot.quantity) <= 0) throw new StockError(400, `Nomor seri ${sn} tidak ditemukan di stok`)
+    await tx.update(stockLots).set({ quantity: 0, updatedAt: new Date() }).where(eq(stockLots.id, lot.id))
+    allocs.push({ lotId: lot.id, lotCode: sn, quantity: 1 })
+  }
+  return allocs
+}
+
+/** Konsumsi FIFO lot biasa bila ada baris lot; tanpa lot = kompatibilitas mundur. */
+async function consumeFifoLots(tx: Tx, tenantId: string, itemId: string, qty: number, locationId: string | null): Promise<LotAlloc[]> {
+  const conds = [eq(stockLots.tenantId, tenantId), eq(stockLots.itemId, itemId), isNull(stockLots.serialNumber)]
+  if (locationId) conds.push(sql`(${stockLots.locationId} = ${locationId} or ${stockLots.locationId} is null)`)
+  const rows = await tx.select().from(stockLots).where(and(...conds))
+    .orderBy(sql`${stockLots.expiryDate} asc nulls last`, asc(stockLots.createdAt))
+  const usable = rows.filter((r) => r.quantity > 0)
+  const total = usable.reduce((a, r) => a + r.quantity, 0)
+  if (total === 0) return []
+  if (total < qty) throw new StockError(400, 'Stok lot tidak mencukupi untuk penjualan ini')
+  const allocs: LotAlloc[] = []
+  let remain = qty
+  for (const lot of usable) {
+    if (remain <= 0) break
+    const take = Math.min(lot.quantity, remain)
+    await tx.update(stockLots).set({ quantity: lot.quantity - take, updatedAt: new Date() }).where(eq(stockLots.id, lot.id))
+    allocs.push({ lotId: lot.id, lotCode: lot.lotCode, quantity: take })
+    remain -= take
+  }
+  return allocs
+}
+
 async function resolveCogsAccountId(tx: Tx, tenantId: string): Promise<string> {
   await ensureDefaultAccounts(tx, tenantId)
   const rows = await tx.execute(sql`
@@ -106,16 +148,17 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
   const body = getValidated<typeof checkoutSchema>(c, 'json')!
 
   // Gabungkan baris duplikat per item+reservasi+lokasi+diskon sebelum mutasi.
-  type Agg = { catalogItemId: string; quantity: number; reservationId: string | null; locationId: string | null; discountPct: number; unitPriceOverride: string | null; note: string }
+  type Agg = { catalogItemId: string; quantity: number; reservationId: string | null; locationId: string | null; discountPct: number; unitPriceOverride: string | null; note: string; serialNumbers: string[] }
   const aggregated = new Map<string, Agg>()
   for (const item of body.items) {
     const discountPct = item.discountPct ?? 0
     const unitPriceOverride = item.unitPriceOverride ?? null
     const note = item.note ?? ''
-    const key = `${item.catalogItemId}|${item.reservationId ?? ''}|${item.locationId ?? ''}|${discountPct}|${unitPriceOverride ?? ''}|${note}`
+    const serialNumbers = item.serialNumbers ?? []
+    const key = `${item.catalogItemId}|${item.reservationId ?? ''}|${item.locationId ?? ''}|${discountPct}|${unitPriceOverride ?? ''}|${note}|${[...serialNumbers].sort().join(',')}`
     const prev = aggregated.get(key)
     if (prev) prev.quantity += item.quantity
-    else aggregated.set(key, { catalogItemId: item.catalogItemId, quantity: item.quantity, reservationId: item.reservationId ?? null, locationId: item.locationId ?? null, discountPct, unitPriceOverride, note })
+    else aggregated.set(key, { catalogItemId: item.catalogItemId, quantity: item.quantity, reservationId: item.reservationId ?? null, locationId: item.locationId ?? null, discountPct, unitPriceOverride, note, serialNumbers })
   }
 
   try {
@@ -189,12 +232,12 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
       for (const entry of aggregated.values()) {
         // Snapshot harga/biaya dari master terkunci (harga klien tidak diterima).
         const itemRows = await tx.execute(sql`
-          select id, name, price, cost_price, is_track_inventory from catalog_items
+          select id, name, price, cost_price, is_track_inventory, track_serial from catalog_items
           where id = ${entry.catalogItemId} and tenant_id = ${tenant.tenantId}
           for update
         `)
         const item = (itemRows as unknown as Array<Record<string, unknown>>)[0] as
-          | { id: string; name: string; price: string; cost_price: string; is_track_inventory: boolean }
+          | { id: string; name: string; price: string; cost_price: string; is_track_inventory: boolean; track_serial: boolean }
           | undefined
         if (!item) throw new StockError(404, 'Catalog item not found')
 
@@ -262,6 +305,26 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
           movements.push({ catalogItemId: entry.catalogItemId, quantity: entry.quantity, stockBefore: applied.stockBefore, stockAfter: applied.stockAfter, movementId })
         }
 
+        // Serial/lot capture (ala Odoo): item serial wajib nomornya
+        // cocok kuantitas bila diisi; lot biasa FIFO bila ada lot.
+        // Baris reservasi dilewati (sudah dialokasikan jalur reservasi).
+        let serialNumbers: string[] = []
+        let lotAllocations: LotAlloc[] = []
+        if (!entry.reservationId && item.is_track_inventory) {
+          if (item.track_serial) {
+            if (entry.serialNumbers.length > 0 && entry.serialNumbers.length !== entry.quantity) {
+              throw new StockError(400, `Item ${item.name} terlacak serial: isi ${entry.quantity} nomor seri`)
+            }
+            if (new Set(entry.serialNumbers).size !== entry.serialNumbers.length) {
+              throw new StockError(400, 'Nomor seri duplikat dalam satu baris')
+            }
+            serialNumbers = entry.serialNumbers
+            lotAllocations = await consumeSerialLots(tx, tenant.tenantId, entry.catalogItemId, serialNumbers)
+          } else {
+            lotAllocations = await consumeFifoLots(tx, tenant.tenantId, entry.catalogItemId, entry.quantity, entry.locationId)
+          }
+        }
+
         await tx.insert(posSaleLines).values({
           tenantId: tenant.tenantId,
           posSaleId: sale.id,
@@ -276,6 +339,8 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
           discountPct: entry.discountPct,
           discountAmount: fromCents(discountCents),
           note: entry.note,
+          serialNumbers,
+          lotAllocations,
         })
       }
 
@@ -488,6 +553,7 @@ const refundLinesSchema = z.object({
   lines: z.array(z.object({
     lineId: z.string().uuid(),
     quantity: z.number().int().positive(),
+    serialNumbers: z.array(z.string().min(1).max(100)).max(1000).optional(),
   })).min(1),
   payments: refundPaymentsSchema.optional(),
 })
@@ -512,7 +578,7 @@ async function executeRefund(
   tenantId: string,
   authUserId: string,
   sale: RefundSaleRow,
-  refundLines: Array<{ line: typeof posSaleLines.$inferSelect; alreadyRefundedNetCents: bigint; quantity: number }>,
+  refundLines: Array<{ line: typeof posSaleLines.$inferSelect; alreadyRefundedNetCents: bigint; quantity: number; serialNumbers?: string[] }>,
   paymentsAlloc: RefundAlloc[],
   reason: string | undefined,
   meta: ReturnType<typeof auditMeta>,
@@ -541,6 +607,32 @@ async function executeRefund(
       performedBy: authUserId,
       notes: `Refund POS ${sale.sale_number}`,
     })
+    // Pulihkan serial/lot yang terpotong saat penjualan.
+    const lineSerials = (line.serialNumbers as string[] | null) ?? []
+    const alreadyReturned = new Set((line.returnedSerialNumbers as string[] | null) ?? [])
+    if (lineSerials.length > 0 && !line.reservationId) {
+      const toReturn = entry.serialNumbers ?? lineSerials.filter((sn) => !alreadyReturned.has(sn)).slice(0, quantity)
+      for (const sn of toReturn) {
+        const [lot] = await tx.select().from(stockLots)
+          .where(and(eq(stockLots.tenantId, tenantId), eq(stockLots.serialNumber, sn)))
+          .limit(1)
+        if (lot && lot.quantity === 0) {
+          await tx.update(stockLots).set({ quantity: 1, updatedAt: new Date() }).where(eq(stockLots.id, lot.id))
+        }
+      }
+    } else if (!line.reservationId) {
+      const allocs = [...(((line.lotAllocations as LotAlloc[] | null) ?? []))]
+      let remainingRestore = quantity
+      for (const alloc of allocs) {
+        if (remainingRestore <= 0) break
+        if (alloc.quantity <= 0) continue
+        const restore = Math.min(alloc.quantity, remainingRestore)
+        await tx.execute(sql`update stock_lots set quantity = quantity + ${restore}, updated_at = now() where id = ${alloc.lotId} and tenant_id = ${tenantId}`)
+        alloc.quantity -= restore
+        remainingRestore -= restore
+      }
+      entry.line = { ...line, lotAllocations: allocs }
+    }
     const [item] = await tx.select({ isTrackInventory: catalogItems.isTrackInventory })
       .from(catalogItems)
       .where(and(eq(catalogItems.id, line.catalogItemId), eq(catalogItems.tenantId, tenantId)))
@@ -604,9 +696,13 @@ async function executeRefund(
     if (entry) {
       const lineNetFull = lineAmountCents(line.quantity, String(line.unitPrice)) - toCents(String(line.discountAmount ?? '0.00'))
       const cumulativeNet = divRoundHalfUp(lineNetFull * BigInt(newQty), BigInt(line.quantity))
+      const prevReturned = (line.returnedSerialNumbers as string[] | null) ?? []
+      const newlyReturned = entry.serialNumbers ?? []
       await tx.update(posSaleLines).set({
         refundedQuantity: newQty,
         refundedAmount: fromCents(cumulativeNet),
+        returnedSerialNumbers: [...prevReturned, ...newlyReturned.filter((sn) => !prevReturned.includes(sn))],
+        lotAllocations: (entry.line.lotAllocations as LotAlloc[] | null) ?? [],
       }).where(eq(posSaleLines.id, line.id))
     }
   }
@@ -676,7 +772,11 @@ posSalesRouter.post('/:id/refund', validate(fullRefundSchema, 'json'), async (c)
         .where(and(eq(posSaleLines.posSaleId, id), eq(posSaleLines.tenantId, tenant.tenantId)))
       const refundLines = lines
         .filter((line) => line.refundedQuantity < line.quantity)
-        .map((line) => ({ line, alreadyRefundedNetCents: toCents(String(line.refundedAmount ?? '0.00')), quantity: line.quantity - line.refundedQuantity }))
+        .map((line) => {
+          const returned = new Set((line.returnedSerialNumbers as string[] | null) ?? [])
+          const remainingSerials = ((line.serialNumbers as string[] | null) ?? []).filter((sn) => !returned.has(sn))
+          return { line, alreadyRefundedNetCents: toCents(String(line.refundedAmount ?? '0.00')), quantity: line.quantity - line.refundedQuantity, serialNumbers: remainingSerials }
+        })
       const allocs = await originalPayments(tx, tenant.tenantId, sale)
       // Grand refund penuh = sisa grand yang belum direfund.
       const remainingGrand = toCents(sale.total) - toCents(sale.refunded_amount ?? '0.00')
@@ -710,7 +810,7 @@ posSalesRouter.post('/:id/refund-lines', validate(refundLinesSchema, 'json'), as
       const lines = await tx.select().from(posSaleLines)
         .where(and(eq(posSaleLines.posSaleId, id), eq(posSaleLines.tenantId, tenant.tenantId)))
       const byId = new Map(lines.map((l) => [l.id, l]))
-      const refundLines: Array<{ line: typeof posSaleLines.$inferSelect; alreadyRefundedNetCents: bigint; quantity: number }> = []
+      const refundLines: Array<{ line: typeof posSaleLines.$inferSelect; alreadyRefundedNetCents: bigint; quantity: number; serialNumbers?: string[] }> = []
       const seen = new Set<string>()
       for (const input of body.lines) {
         if (seen.has(input.lineId)) throw new StockError(400, 'Baris refund duplikat')
@@ -721,7 +821,17 @@ posSalesRouter.post('/:id/refund-lines', validate(refundLinesSchema, 'json'), as
         if (input.quantity > remaining) {
           throw new StockError(400, `Qty refund ${line.itemName || line.id} melebihi sisa ${remaining}`)
         }
-        refundLines.push({ line, alreadyRefundedNetCents: toCents(String(line.refundedAmount ?? '0.00')), quantity: input.quantity })
+        if (input.serialNumbers && input.serialNumbers.length !== input.quantity) {
+          throw new StockError(400, 'Jumlah nomor seri refund harus sama dengan kuantitas refund baris ini')
+        }
+        const lineSerialsNow = (line.serialNumbers as string[] | null) ?? []
+        const alreadyReturnedNow = new Set((line.returnedSerialNumbers as string[] | null) ?? [])
+        const remainingSerials = lineSerialsNow.filter((sn) => !alreadyReturnedNow.has(sn))
+        const chosenSerials = input.serialNumbers ?? remainingSerials.slice(0, input.quantity)
+        for (const sn of chosenSerials) {
+          if (!remainingSerials.includes(sn)) throw new StockError(400, `Nomor seri ${sn} sudah dikembalikan atau bukan milik baris ini`)
+        }
+        refundLines.push({ line, alreadyRefundedNetCents: toCents(String(line.refundedAmount ?? '0.00')), quantity: input.quantity, serialNumbers: chosenSerials })
       }
 
       const saleTotalCents = toCents(sale.total)

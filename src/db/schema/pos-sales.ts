@@ -1,4 +1,4 @@
-import { pgTable, uuid, varchar, integer, decimal, timestamp, unique } from 'drizzle-orm/pg-core'
+import { pgTable, uuid, varchar, integer, decimal, timestamp, unique, jsonb } from 'drizzle-orm/pg-core'
 import { tenants } from './tenants'
 import { users } from './users'
 import { clients } from './clients'
@@ -57,6 +57,9 @@ export const posSaleLines = pgTable('pos_sale_lines', {
   discountAmount: decimal('discount_amount', { precision: 15, scale: 2 }).default('0.00').notNull(),
   note: varchar('note', { length: 500 }).default('').notNull(),
   refundedQuantity: integer('refunded_quantity').default(0).notNull(),
+  serialNumbers: jsonb('serial_numbers').$type<string[]>().default([]).notNull(),
+  returnedSerialNumbers: jsonb('returned_serial_numbers').$type<string[]>().default([]).notNull(),
+  lotAllocations: jsonb('lot_allocations').$type<Array<{ lotId: string; lotCode: string; quantity: number }>>().default([]).notNull(),
   refundedAmount: decimal('refunded_amount', { precision: 15, scale: 2 }).default('0.00').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 })

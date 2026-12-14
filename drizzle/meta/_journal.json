@@ -456,6 +456,13 @@
       "when": 1797273356636,
       "tag": "0064_journal_refund_multi",
       "breakpoints": true
+    },
+    {
+      "idx": 65,
+      "version": "7",
+      "when": 1797273608314,
+      "tag": "0065_v1_pos_serial_capture",
+      "breakpoints": true
     }
   ]
 }

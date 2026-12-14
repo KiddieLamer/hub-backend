@@ -408,6 +408,79 @@ describe.skipIf(!hasDb)('POS payments + discount + refund integration', () => {
     expect(onlyB.json.totals.ordersPosted).toBe(1)
   }, 90000)
 
+  it('serial/lot capture: checkout serial spesifik memotong lot, serial asing 400, refund memulihkan; lot FIFO terpotong', async () => {
+    await req('PATCH', '/api/pos-sessions/config', { taxEnabled: false })
+    const { eq, and } = await import('drizzle-orm')
+
+    const serialItem = await req('POST', '/api/catalog/items', {
+      itemCode: 'POS-SER-1', name: 'Laptop Kasir', type: 'item', price: 100000, costPrice: 80000,
+      unit: 'unit', isTrackInventory: true, trackSerial: true, stockQuantity: 0,
+    })
+    expect(serialItem.status).toBe(201)
+    const serialItemId = serialItem.json.item.id
+
+    const lotItem = await req('POST', '/api/catalog/items', {
+      itemCode: 'POS-LOT-1', name: 'Semen Lot POS', type: 'item', price: 50000, costPrice: 40000,
+      unit: 'sak', isTrackInventory: true, stockQuantity: 0,
+    })
+    expect(lotItem.status).toBe(201)
+    const lotItemId = lotItem.json.item.id
+
+    async function receipt(lines: any[]) {
+      const created = await req('POST', '/api/stock-pickings', { type: 'receipt', lines })
+      expect(created.status).toBe(201)
+      const picking = created.json.picking
+      const done = await req('POST', `/api/stock-pickings/${picking.id}/validate`, {
+        lines: picking.moves.map((mv: any) => ({ moveId: mv.id, quantityDone: mv.quantityDemand })),
+        createBackorder: false,
+      })
+      expect(done.status).toBe(200)
+    }
+    await receipt([{ catalogItemId: serialItemId, quantity: 2, serialNumbers: ['SN-POS-1', 'SN-POS-2'] }])
+    await receipt([{ catalogItemId: lotItemId, quantity: 10, lotCode: 'BATCH-POS' }])
+
+    const badSerial = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: serialItemId, quantity: 1, serialNumbers: ['SN-TIDAK-ADA'] }],
+      paymentMethod: 'cash',
+    })
+    expect(badSerial.status).toBe(400)
+
+    const sale = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: serialItemId, quantity: 1, serialNumbers: ['SN-POS-1'] }],
+      paymentMethod: 'cash',
+    })
+    expect(sale.status).toBe(201)
+    const saleId = sale.json.posSale.id
+
+    const [lot1] = await db.select().from(schema.stockLots)
+      .where(and(eq(schema.stockLots.tenantId, tenantId), eq(schema.stockLots.serialNumber, 'SN-POS-1')))
+    expect(lot1.quantity).toBe(0)
+
+    const detail = await req('GET', `/api/pos-sales/${saleId}`)
+    expect(detail.json.lines[0].serialNumbers).toEqual(['SN-POS-1'])
+
+    const refunded = await req('POST', `/api/pos-sales/${saleId}/refund-lines`, {
+      lines: [{ lineId: detail.json.lines[0].id, quantity: 1, serialNumbers: ['SN-POS-1'] }],
+    })
+    expect(refunded.status).toBe(200)
+    const [lot1After] = await db.select().from(schema.stockLots)
+      .where(and(eq(schema.stockLots.tenantId, tenantId), eq(schema.stockLots.serialNumber, 'SN-POS-1')))
+    expect(lot1After.quantity).toBe(1)
+    const detailAfter = await req('GET', `/api/pos-sales/${saleId}`)
+    expect(detailAfter.json.lines[0].returnedSerialNumbers).toEqual(['SN-POS-1'])
+
+    const lotSale = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: lotItemId, quantity: 3 }],
+      paymentMethod: 'cash',
+    })
+    expect(lotSale.status).toBe(201)
+    const [batchRow] = await db.select().from(schema.stockLots)
+      .where(and(eq(schema.stockLots.tenantId, tenantId), eq(schema.stockLots.lotCode, 'BATCH-POS')))
+    expect(batchRow.quantity).toBe(7)
+    const lotDetail = await req('GET', `/api/pos-sales/${lotSale.json.posSale.id}`)
+    expect(lotDetail.json.lines[0].lotAllocations[0]).toMatchObject({ lotCode: 'BATCH-POS', quantity: 3 })
+  }, 120000)
+
   it('isolasi tenant: sale tenant lain tidak terbaca dan tidak bisa direfund (404)', async () => {
     const read = await req('GET', `/api/pos-sales/${splitSaleId}`, undefined, otherTenantId)
     expect(read.status).toBe(404)
