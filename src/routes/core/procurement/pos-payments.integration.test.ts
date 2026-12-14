@@ -310,6 +310,47 @@ describe.skipIf(!hasDb)('POS payments + discount + refund integration', () => {
     else expect([403, 404]).toContain(otherTables.status)
   }, 90000)
 
+  it('multi-store: toko dibuat, register ditempel, penjualan bertag toko, laporan per toko mengelompokkan omzet', async () => {
+    const created = await req('POST', '/api/pos-sessions/stores', { name: 'Toko B' })
+    expect(created.status).toBe(201)
+    const storeB = created.json.store.id
+
+    const listed = await req('GET', '/api/pos-sessions/stores')
+    expect(listed.status).toBe(200)
+    expect(listed.json.stores.some((st: any) => st.id === storeB && st.name === 'Toko B')).toBe(true)
+
+    const patched = await req('PATCH', '/api/pos-sessions/config', { storeId: storeB })
+    expect(patched.status).toBe(200)
+    expect(patched.json.config.storeId).toBe(storeB)
+
+    // PPN masih aktif dari test sebelumnya: 25000 + 11% = 27750.
+    const sale = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      payments: [{ method: 'cash', amount: '27750.00' }],
+    })
+    expect(sale.status).toBe(201)
+    expect(sale.json.posSale.storeId).toBe(storeB)
+
+    const report = await req('GET', '/api/pos-sales/report?from=2026-01-01&to=2027-12-31')
+    expect(report.status).toBe(200)
+    const rowB = (report.json.stores as any[]).find((r) => r.storeId === storeB)
+    expect(rowB).toBeTruthy()
+    expect(rowB.storeName).toBe('Toko B')
+    expect(rowB.ordersPosted).toBe(1)
+    expect(rowB.omzetPosted).toBe('27750.00')
+    expect(rowB.omzetNeto).toBe('27750.00')
+    expect(rowB.avgBasket).toBe('27750.00')
+    const rowNone = (report.json.stores as any[]).find((r) => r.storeId === null)
+    expect(rowNone).toBeTruthy()
+    expect(rowNone.ordersPosted).toBeGreaterThanOrEqual(1)
+
+    const onlyB = await req('GET', `/api/pos-sales/report?storeId=${storeB}`)
+    expect(onlyB.status).toBe(200)
+    expect(onlyB.json.stores).toHaveLength(1)
+    expect(onlyB.json.stores[0].storeId).toBe(storeB)
+    expect(onlyB.json.totals.ordersPosted).toBe(1)
+  }, 90000)
+
   it('isolasi tenant: sale tenant lain tidak terbaca dan tidak bisa direfund (404)', async () => {
     const read = await req('GET', `/api/pos-sales/${splitSaleId}`, undefined, otherTenantId)
     expect(read.status).toBe(404)

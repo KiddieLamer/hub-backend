@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { eq, and, desc, sql } from 'drizzle-orm'
 import { db } from '../../../db'
-import { posSessions, posConfigs, posSales, posCashMovements, posTables, financeTaxCodes, tenants } from '../../../db/schema'
+import { posSessions, posConfigs, posSales, posCashMovements, posTables, posStores, financeTaxCodes, tenants } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
@@ -112,6 +112,8 @@ posSessionsRouter.post('/', validate(createSessionSchema, 'json'), async (c) => 
     const session = await db.transaction(async (tx) => {
       await tx.insert(posConfigs).values({ tenantId: tenant.tenantId })
         .onConflictDoNothing({ target: [posConfigs.tenantId] })
+      const [cfgRow] = await tx.select({ storeId: posConfigs.storeId }).from(posConfigs)
+        .where(eq(posConfigs.tenantId, tenant.tenantId)).limit(1)
       const sessionNumber = await nextDocumentNumber(tx, tenant.tenantId, 'pos_session', new Date())
       const [row] = await tx.insert(posSessions).values({
         tenantId: tenant.tenantId,
@@ -119,6 +121,7 @@ posSessionsRouter.post('/', validate(createSessionSchema, 'json'), async (c) => 
         openedBy: authUser.id,
         state: 'opening_control',
         openingCash: body.openingCash,
+        storeId: cfgRow?.storeId ?? null,
       }).returning()
       await recordAuditTx(tx, tenant.tenantId, authUser.id, {
         action: 'pos_session.create', module: 'pos', recordId: row.id,
@@ -173,8 +176,68 @@ posSessionsRouter.get('/', async (c) => {
   return c.json({ sessions: rows, total: rows.length })
 })
 
+// ── Toko (multi-store): register POS menempel ke toko ──
+const posStoreSchema = z.object({
+  name: z.string().min(1).max(255),
+  address: z.string().max(500).nullable().optional(),
+})
+
+posSessionsRouter.get('/stores', async (c) => {
+  const tenant = c.get('tenant')
+  const rows = await db.select().from(posStores)
+    .where(and(eq(posStores.tenantId, tenant.tenantId), eq(posStores.isActive, true)))
+    .orderBy(posStores.name)
+  return c.json({ stores: rows, total: rows.length })
+})
+
+posSessionsRouter.post('/stores', validate(posStoreSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof posStoreSchema>(c, 'json')!
+  const saved = await db.transaction(async (tx) => {
+    const [row] = await tx.insert(posStores).values({
+      tenantId: tenant.tenantId,
+      name: body.name.trim(),
+      address: body.address ?? null,
+    }).returning()
+    await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+      action: 'pos_store.create', module: 'procurement', recordId: row.id,
+      newValues: { name: row.name, address: row.address },
+    }, auditMeta(c))
+    return row
+  })
+  return c.json({ store: saved }, 201)
+})
+
+posSessionsRouter.patch('/stores/:id', async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
+  const body = (await c.req.json().catch(() => ({}))) as { name?: string; address?: string | null; isActive?: boolean }
+  const [existing] = await db.select().from(posStores)
+    .where(and(eq(posStores.id, id), eq(posStores.tenantId, tenant.tenantId))).limit(1)
+  if (!existing) return c.json({ error: 'Store not found' }, 404)
+  const [updated] = await db.update(posStores).set({
+    ...(body.name !== undefined ? { name: String(body.name).slice(0, 255) } : {}),
+    ...(body.address !== undefined ? { address: body.address ? String(body.address).slice(0, 500) : null } : {}),
+    ...(body.isActive !== undefined ? { isActive: Boolean(body.isActive) } : {}),
+    updatedAt: new Date(),
+  }).where(eq(posStores.id, id)).returning()
+  return c.json({ store: updated })
+})
+
+posSessionsRouter.delete('/stores/:id', async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
+  const [existing] = await db.select().from(posStores)
+    .where(and(eq(posStores.id, id), eq(posStores.tenantId, tenant.tenantId))).limit(1)
+  if (!existing) return c.json({ error: 'Store not found' }, 404)
+  await db.update(posStores).set({ isActive: false, updatedAt: new Date() }).where(eq(posStores.id, id))
+  return c.json({ message: 'Store deactivated' })
+})
+
 // ── Pengaturan POS per-tenant (PPN opsional, jenis usaha, floor plan) ──
 const posConfigSchema = z.object({
+  storeId: z.string().uuid().nullable().optional(),
   taxEnabled: z.boolean().optional(),
   taxRate: z.string().regex(/^\d{1,3}(\.\d{1,2})?$/).nullable().optional(),
   businessType: z.enum(['retail', 'restaurant']).optional(),
@@ -195,8 +258,15 @@ posSessionsRouter.patch('/config', validate(posConfigSchema, 'json'), async (c) 
   try {
     const updated = await db.transaction(async (tx) => {
       const cfg = await ensurePosConfig(tx, tenant.tenantId)
+      if (body.storeId) {
+        const [store] = await tx.select().from(posStores)
+          .where(and(eq(posStores.id, body.storeId), eq(posStores.tenantId, tenant.tenantId), eq(posStores.isActive, true)))
+          .limit(1)
+        if (!store) throw new SessionError(404, 'Store not found in this tenant')
+      }
       const nextBusinessType = body.businessType ?? cfg.businessType
       const [out] = await tx.update(posConfigs).set({
+        ...(body.storeId !== undefined ? { storeId: body.storeId } : {}),
         ...(body.taxEnabled !== undefined ? { taxEnabled: body.taxEnabled } : {}),
         ...(body.taxRate !== undefined ? { taxRate: body.taxRate } : {}),
         ...(body.businessType !== undefined ? { businessType: body.businessType } : {}),

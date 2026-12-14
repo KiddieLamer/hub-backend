@@ -428,6 +428,13 @@
       "when": 1797269445896,
       "tag": "0060_v1_pos_config_tax_floorplan",
       "breakpoints": true
+    },
+    {
+      "idx": 61,
+      "version": "7",
+      "when": 1797271563380,
+      "tag": "0061_v1_pos_multi_store",
+      "breakpoints": true
     }
   ]
 }

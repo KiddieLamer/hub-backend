@@ -9,6 +9,20 @@ import { accounts } from './journal'
  * satu config implisit per tenant, satu sesi aktif (opening_control/
  * opened/closing_control) per tenant, jurnal per-sale dipertahankan.
  */
+/** Toko/outlet (multi-store ala Odoo Shop): register POS menempel ke toko. */
+export const posStores = pgTable('pos_stores', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  name: varchar('name', { length: 255 }).notNull(),
+  address: varchar('address', { length: 500 }),
+  isActive: boolean('is_active').default(true).notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+})
+
+export type PosStore = typeof posStores.$inferSelect
+export type NewPosStore = typeof posStores.$inferInsert
+
 export const posConfigs = pgTable('pos_configs', {
   id: uuid('id').defaultRandom().primaryKey(),
   tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
@@ -18,6 +32,7 @@ export const posConfigs = pgTable('pos_configs', {
   businessType: varchar('business_type', { length: 20 }).default('retail').notNull(),
   enableFloorPlan: boolean('enable_floor_plan').default(false).notNull(),
   differenceAccountId: uuid('difference_account_id').references(() => accounts.id, { onDelete: 'set null' }),
+  storeId: uuid('store_id').references(() => posStores.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 }, (table) => [
@@ -34,6 +49,7 @@ export const posSessions = pgTable('pos_sessions', {
   openedBy: uuid('opened_by').references(() => users.id, { onDelete: 'restrict' }).notNull(),
   state: varchar('state', { length: 20 }).default('opening_control').notNull(),
   openingCash: decimal('opening_cash', { precision: 15, scale: 2 }).default('0.00').notNull(),
+  storeId: uuid('store_id').references(() => posStores.id, { onDelete: 'set null' }),
   expectedCash: decimal('expected_cash', { precision: 15, scale: 2 }),
   countedCash: decimal('counted_cash', { precision: 15, scale: 2 }),
   difference: decimal('difference', { precision: 15, scale: 2 }),

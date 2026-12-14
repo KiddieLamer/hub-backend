@@ -8,7 +8,7 @@ import { tenantMiddleware, type TenantVariables } from '../../../middleware/tena
 import { validate, getValidated } from '../../../middleware/validate'
 import { platformScopeGuard } from '../../../lib/platform-scope'
 import { applyStockMovement, consumeReservation, StockError } from '../../../lib/stock'
-import { stockReservations, posSales, posSaleLines, posSalePayments, posSessions, clients, catalogItems, invoices, invoiceItems, posConfigs, posTables, financeTaxCodes, tenants, users } from '../../../db/schema'
+import { stockReservations, posSales, posSaleLines, posSalePayments, posSessions, clients, catalogItems, invoices, invoiceItems, posConfigs, posTables, posStores, financeTaxCodes, tenants, users } from '../../../db/schema'
 import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { postJournalEntry, ensureDefaultAccounts, JournalPostingError } from '../../../lib/journal'
 import { fromCents, toCents, lineAmountCents } from '../../../lib/money'
@@ -129,26 +129,29 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
       // Gerbang sesi (keputusan Q3): checkout wajib menempel ke sesi opened
       // tenant — eksplisit via sessionId atau satu-satunya sesi opened aktif.
       let sessionId: string
+      let sessionStoreId: string | null = null
       if (body.sessionId) {
         const rows = await tx.execute(sql`
-          select id, state from pos_sessions
+          select id, state, store_id from pos_sessions
           where id = ${body.sessionId} and tenant_id = ${tenant.tenantId}
           for update
         `)
-        const sRow = (rows as unknown as Array<Record<string, unknown>>)[0] as { id: string; state: string } | undefined
+        const sRow = (rows as unknown as Array<Record<string, unknown>>)[0] as { id: string; state: string; store_id: string | null } | undefined
         if (!sRow) throw new StockError(404, 'POS session not found')
         if (sRow.state !== 'opened') throw new StockError(409, `Sesi POS berstatus ${sRow.state}, checkout tidak dapat dilakukan`)
         sessionId = sRow.id
+        sessionStoreId = (sRow.store_id as string | null) ?? null
       } else {
         const rows = await tx.execute(sql`
-          select id from pos_sessions
+          select id, store_id from pos_sessions
           where tenant_id = ${tenant.tenantId} and state = 'opened'
           limit 1
           for update
         `)
-        const sRow = (rows as unknown as Array<Record<string, unknown>>)[0] as { id: string } | undefined
+        const sRow = (rows as unknown as Array<Record<string, unknown>>)[0] as { id: string; store_id: string | null } | undefined
         if (!sRow) throw new StockError(409, 'Tidak ada sesi POS yang opened — buka sesi terlebih dahulu')
         sessionId = sRow.id
+        sessionStoreId = (sRow.store_id as string | null) ?? null
       }
 
       const posCfg = await ensurePosConfig(tx, tenant.tenantId)
@@ -173,6 +176,7 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
         paymentMethod: headerMethod,
         note: body.note ?? '',
         tableId: body.tableId ?? null,
+        storeId: posCfg.storeId ?? sessionStoreId,
         total: '0.00',
       }).returning()
 
@@ -343,6 +347,7 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
         posSale: {
           id: sale.id, saleNumber, total: fromCents(grandCents), subtotal: fromCents(revenueCents),
           taxAmount: fromCents(taxCents), taxRate: effectiveTaxRate, tableId: body.tableId ?? null,
+          storeId: posCfg.storeId ?? sessionStoreId,
           paymentMethod: headerMethod, note: body.note ?? '',
           payments: paymentRows.map((pay) => ({ method: pay.method, amount: fromCents(pay.amountCents) })),
         },
@@ -366,6 +371,87 @@ posSalesRouter.get('/', async (c) => {
     .orderBy(desc(posSales.soldAt))
     .limit(limit)
   return c.json({ posSales: rows, total: rows.length })
+})
+
+/** Laporan per toko (multi-store): order + omzet neto per toko.
+ * Admin/owner/hub-admin melihat semua toko; kasir lain hanya toko
+ * tempat ia pernah berjualan (store_id dari penjualannya sendiri). */
+posSalesRouter.get('/report', async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user') as { id: string; platformRole?: string | null }
+  const role = (tenant as { tenantRole?: string }).tenantRole ?? ''
+  const privileged = authUser.platformRole === 'hub-admin' || ['hub-admin', 'owner', 'admin'].includes(role)
+
+  const fromQ = c.req.query('from')
+  const toQ = c.req.query('to')
+  const storeIdQ = c.req.query('storeId')
+  const dateRe = /^\d{4}-\d{2}-\d{2}$/
+  if ((fromQ && !dateRe.test(fromQ)) || (toQ && !dateRe.test(toQ))) {
+    return c.json({ error: 'Parameter from/to harus format YYYY-MM-DD' }, 400)
+  }
+
+  let scopeStores: Array<string | null> | null = null
+  if (!privileged) {
+    const ownRows = await db.execute(sql`
+      select distinct store_id from pos_sales
+      where tenant_id = ${tenant.tenantId} and sold_by = ${authUser.id}
+    `)
+    scopeStores = (ownRows as unknown as Array<Record<string, unknown>>).map((r) => (r.store_id as string | null) ?? null)
+    if (storeIdQ && !scopeStores.includes(storeIdQ)) {
+      return c.json({ error: 'Anda hanya dapat melihat laporan toko Anda sendiri' }, 403)
+    }
+  }
+
+  const rows = await db.execute(sql`
+    select s.store_id,
+           coalesce(st.name, 'Tanpa toko') as store_name,
+           count(*) filter (where s.status = 'posted')::int as orders_posted,
+           coalesce(sum(s.total) filter (where s.status = 'posted'), 0) as omzet_posted,
+           count(*) filter (where s.status = 'refunded')::int as orders_refunded,
+           coalesce(sum(s.total) filter (where s.status = 'refunded'), 0) as refund_value
+    from pos_sales s
+    left join pos_stores st on st.id = s.store_id
+    where s.tenant_id = ${tenant.tenantId}
+      ${fromQ ? sql`and s.sold_at >= ${fromQ}::timestamp` : sql``}
+      ${toQ ? sql`and s.sold_at < (${toQ}::date + 1)` : sql``}
+      ${storeIdQ ? sql`and s.store_id = ${storeIdQ}` : sql``}
+      ${scopeStores !== null && !storeIdQ
+        ? sql`and (s.store_id is null and ${scopeStores.includes(null)} or s.store_id = any(${scopeStores.filter(Boolean) as string[]}))`
+        : sql``}
+    group by s.store_id, st.name
+    order by omzet_posted desc
+  `)
+
+  const stores = (rows as unknown as Array<Record<string, unknown>>).map((r) => {
+    const posted = toCents(String(r.omzet_posted ?? '0.00'))
+    const refunded = toCents(String(r.refund_value ?? '0.00'))
+    const neto = posted - refunded
+    const postedCount = Number(r.orders_posted ?? 0)
+    return {
+      storeId: (r.store_id as string | null) ?? null,
+      storeName: String(r.store_name ?? 'Tanpa toko'),
+      ordersPosted: postedCount,
+      omzetPosted: fromCents(posted),
+      ordersRefunded: Number(r.orders_refunded ?? 0),
+      refundValue: fromCents(refunded),
+      omzetNeto: fromCents(neto),
+      avgBasket: postedCount > 0 ? fromCents(neto / BigInt(postedCount)) : '0.00',
+    }
+  })
+  const totals = stores.reduce((acc, r) => ({
+    ordersPosted: acc.ordersPosted + r.ordersPosted,
+    omzetNetoCents: acc.omzetNetoCents + toCents(r.omzetNeto),
+    refundValueCents: acc.refundValueCents + toCents(r.refundValue),
+  }), { ordersPosted: 0, omzetNetoCents: 0n, refundValueCents: 0n })
+  return c.json({
+    stores,
+    totals: {
+      ordersPosted: totals.ordersPosted,
+      omzetNeto: fromCents(totals.omzetNetoCents),
+      refundValue: fromCents(totals.refundValueCents),
+    },
+    period: { from: fromQ ?? null, to: toQ ?? null },
+  })
 })
 
 posSalesRouter.get('/:id', async (c) => {
