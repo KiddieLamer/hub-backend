@@ -386,6 +386,13 @@
       "when": 1797258210462,
       "tag": "0054_v1_payroll_work_entries",
       "breakpoints": true
+    },
+    {
+      "idx": 55,
+      "version": "7",
+      "when": 1797259040070,
+      "tag": "0055_v1_replenishment_rules",
+      "breakpoints": true
     }
   ]
 }

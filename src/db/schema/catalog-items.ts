@@ -15,6 +15,8 @@ export const catalogItems = pgTable('catalog_items', {
   unit: varchar('unit', { length: 50 }).default('pcs').notNull(),
   isTrackInventory: boolean('is_track_inventory').default(false).notNull(),
   stockQuantity: integer('stock_quantity').default(0).notNull(),
+  minQty: integer('min_qty'),
+  maxQty: integer('max_qty'),
   status: varchar('status', { length: 20 }).default('active').notNull(),
   imageUrl: text('image_url'),
   /** Semua gambar item; elemen pertama = gambar utama (cover). */

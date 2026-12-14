@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { eq, and, inArray, SQL, ilike, or, gte, lte, count } from 'drizzle-orm'
+import { eq, and, inArray, SQL, ilike, or, gte, lte, count, sql } from 'drizzle-orm'
 import { db } from '../../../db'
 import {
   catalogItems, catalogCategories, catalogLocations, catalogItemLocations,
@@ -36,6 +36,8 @@ const createItemSchema = z.object({
   unit: z.string().max(50).default('pcs'),
   isTrackInventory: z.boolean().default(false),
   stockQuantity: z.number().min(0).default(0),
+  minQty: z.number().int().min(0).nullable().optional(),
+  maxQty: z.number().int().min(0).nullable().optional(),
   status: z.enum(['active', 'archived']).default('active'),
   imageUrl: z.string().optional(),
   images: z.array(z.string()).max(12).optional(),
@@ -202,6 +204,42 @@ catalogItemsRouter.get('/', async (c) => {
 })
 
 // Get item detail
+// Saran replenishment: item terlacak dengan stok tersedia di bawah minimum.
+// Tersedia = stok berjalan - reservasi aktif; saran = target maks - tersedia.
+catalogItemsRouter.get('/reorder-suggestions', async (c) => {
+  const tenant = c.get('tenant')
+  const rows = await db.select().from(catalogItems)
+    .where(and(
+      eq(catalogItems.tenantId, tenant.tenantId),
+      eq(catalogItems.isTrackInventory, true),
+      eq(catalogItems.status, 'active'),
+      sql`${catalogItems.minQty} is not null`,
+    ))
+    .orderBy(catalogItems.name)
+  if (rows.length === 0) return c.json({ suggestions: [] })
+
+  const reservedRows = await db.select({ itemId: stockReservations.itemId, total: sql<number>`coalesce(sum(${stockReservations.quantity}), 0)` })
+    .from(stockReservations)
+    .where(and(eq(stockReservations.tenantId, tenant.tenantId), eq(stockReservations.status, 'active'), inArray(stockReservations.itemId, rows.map((r) => r.id))))
+    .groupBy(stockReservations.itemId)
+  const reservedByItem = new Map(reservedRows.map((r) => [r.itemId, Number(r.total)]))
+
+  const suggestions = rows.flatMap((item) => {
+    const reserved = reservedByItem.get(item.id) ?? 0
+    const available = item.stockQuantity - reserved
+    const minQty = item.minQty ?? 0
+    if (available >= minQty) return []
+    const target = item.maxQty ?? minQty * 2
+    return [{
+      ...item,
+      reservedQuantity: reserved,
+      availableQuantity: available,
+      suggestedQuantity: Math.max(0, target - available),
+    }]
+  })
+  return c.json({ suggestions })
+})
+
 catalogItemsRouter.get('/:id', async (c) => {
   const tenant = c.get('tenant')
   const { id } = c.req.param()
