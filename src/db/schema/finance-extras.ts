@@ -41,6 +41,7 @@ export const financeTaxCodes = pgTable('finance_tax_codes', {
   name: varchar('name', { length: 255 }).notNull(),
   type: varchar('type', { length: 30 }).default('ppn').notNull(),
   rate: decimal('rate', { precision: 5, scale: 2 }).notNull(),
+  cashBasis: boolean('cash_basis').default(false).notNull(),
   isActive: boolean('is_active').default(true).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),

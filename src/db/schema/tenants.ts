@@ -1,4 +1,4 @@
-import { pgTable, uuid, varchar, text, timestamp, integer, boolean } from 'drizzle-orm/pg-core'
+import { pgTable, uuid, varchar, text, timestamp, integer, boolean, date } from 'drizzle-orm/pg-core'
 
 export const tenants = pgTable('tenants', {
   // 1. Identitas & Profil Perusahaan
@@ -18,6 +18,8 @@ export const tenants = pgTable('tenants', {
   docFooter: text('doc_footer'),
   // Pengaturan Invoicing/Sales per tenant (padanan blok Settings Odoo).
   defaultSaleTaxId: uuid('default_sale_tax_id'),
+  currency: varchar('currency', { length: 10 }).default('IDR').notNull(),
+  lockDate: date('lock_date'),
   defaultPurchaseTaxId: uuid('default_purchase_tax_id'),
   quotationValidityDays: integer('quotation_validity_days').default(30).notNull(),
   saleWarningsEnabled: boolean('sale_warnings_enabled').default(true).notNull(),

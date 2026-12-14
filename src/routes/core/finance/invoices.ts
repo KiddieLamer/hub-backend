@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { eq, and, SQL, ilike, count, isNull, desc, sql, inArray } from 'drizzle-orm'
 import { parsePagination, paginated } from '../../../lib/pagination'
 import { db } from '../../../db'
-import { invoices, invoiceItems, paymentsReceived, clients, catalogItems, financeTaxCodes, paymentTerms, invoiceInstallments } from '../../../db/schema'
+import { invoices, invoiceItems, paymentsReceived, clients, catalogItems, financeTaxCodes, paymentTerms, invoiceInstallments, fiscalPositionTaxMappings } from '../../../db/schema'
 import { toCents, fromCents, lineAmountCents, taxCents, quantizeMoney, isScale2Money, sumCents, derivedRatePercent, divRoundHalfUp } from '../../../lib/money'
 import { applyStockMovement } from '../../../lib/stock'
 import { ensureDefaultAccounts } from '../../../lib/journal'
@@ -218,7 +218,7 @@ const recordPaymentSchema = z.object({
   proofUrl: z.string().url().optional(),
 })
 
-type TaxCodeRow = { id: string; code: string; name: string; type: string; rate: string }
+type TaxCodeRow = { id: string; code: string; name: string; type: string; rate: string; cashBasis?: boolean }
 
 /**
  * Resolve tax code per line: wajib milik tenant yang sama dan aktif.
@@ -233,7 +233,7 @@ async function resolveTaxCodes(
   const map = new Map<string, TaxCodeRow>()
   if (clean.length === 0) return map
   const rows = await tx
-    .select({ id: financeTaxCodes.id, code: financeTaxCodes.code, name: financeTaxCodes.name, type: financeTaxCodes.type, rate: financeTaxCodes.rate, isActive: financeTaxCodes.isActive })
+    .select({ id: financeTaxCodes.id, code: financeTaxCodes.code, name: financeTaxCodes.name, type: financeTaxCodes.type, rate: financeTaxCodes.rate, isActive: financeTaxCodes.isActive, cashBasis: financeTaxCodes.cashBasis })
     .from(financeTaxCodes)
     .where(and(inArray(financeTaxCodes.id, clean), eq(financeTaxCodes.tenantId, tenantId)))
   for (const r of rows) {
@@ -485,12 +485,31 @@ invoicesRouter.post('/', validate(createInvoiceSchema, 'json'), async (c) => {
       // Tax code per line (P1): resolve + validasi kepemilikan tenant & status aktif.
       const taxCodes = await resolveTaxCodes(tx, tenant.tenantId, body.items.map((i) => i.taxCodeId))
 
+      // Fiscal position pelanggan: petakan tax code masuk ke code keluar.
+      const fiscalMap = new Map<string, TaxCodeRow>()
+      {
+        const [clientRow] = await tx.select({ fiscalPositionId: clients.fiscalPositionId }).from(clients)
+          .where(and(eq(clients.id, body.clientId), eq(clients.tenantId, tenant.tenantId))).limit(1)
+        if (clientRow?.fiscalPositionId) {
+          const mappings = await tx.select().from(fiscalPositionTaxMappings)
+            .where(eq(fiscalPositionTaxMappings.positionId, clientRow.fiscalPositionId))
+          if (mappings.length > 0) {
+            const outCodes = await resolveTaxCodes(tx, tenant.tenantId, mappings.map((m) => m.taxCodeOutId))
+            for (const m of mappings) {
+              const out = outCodes.get(m.taxCodeOutId)
+              if (out) fiscalMap.set(m.taxCodeInId, out)
+            }
+          }
+        }
+      }
+
       // Total dihitung dalam cents (BigInt, tanpa float): line terkuantisasi → subtotal →
       // pajak per line (tarif snapshot tax code bila ada, selain itu tarif header) → grand total.
       const headerRate = String(body.taxRate ?? 11)
       const lineCents = body.items.map((item) => lineAmountCents(String(item.quantity), String(item.unitPrice)))
       const lineTaxCents = body.items.map((item, i) => {
-        const code = item.taxCodeId ? taxCodes.get(item.taxCodeId) : undefined
+        const code0 = item.taxCodeId ? taxCodes.get(item.taxCodeId) : undefined
+        const code = code0 ? (fiscalMap.get(code0.id) ?? code0) : undefined
         return taxCents(lineCents[i], code ? code.rate : headerRate)
       })
       const subtotalCents = sumCents(lineCents)
@@ -535,7 +554,8 @@ invoicesRouter.post('/', validate(createInvoiceSchema, 'json'), async (c) => {
 
       await tx.insert(invoiceItems).values(
         body.items.map((item, i) => {
-          const code = item.taxCodeId ? taxCodes.get(item.taxCodeId) : undefined
+          const code0 = item.taxCodeId ? taxCodes.get(item.taxCodeId) : undefined
+        const code = code0 ? (fiscalMap.get(code0.id) ?? code0) : undefined
           return {
             invoiceId: inv.id,
             catalogItemId: item.catalogItemId || null,
@@ -635,6 +655,23 @@ invoicesRouter.patch('/:id', validate(createInvoiceSchema.partial(), 'json'), as
       const nextTaxRate = body.taxRate !== undefined ? String(body.taxRate) : existing.taxRate
       const taxCodes = items?.length ? await resolveTaxCodes(tx, tenant.tenantId, items.map((i) => i.taxCodeId)) : new Map<string, TaxCodeRow>()
 
+      const fiscalMap = new Map<string, TaxCodeRow>()
+      {
+        const [clientRow] = await tx.select({ fiscalPositionId: clients.fiscalPositionId }).from(clients)
+          .where(and(eq(clients.id, existing.clientId), eq(clients.tenantId, tenant.tenantId))).limit(1)
+        if (clientRow?.fiscalPositionId) {
+          const mappings = await tx.select().from(fiscalPositionTaxMappings)
+            .where(eq(fiscalPositionTaxMappings.positionId, clientRow.fiscalPositionId))
+          if (mappings.length > 0) {
+            const outCodes = await resolveTaxCodes(tx, tenant.tenantId, mappings.map((m) => m.taxCodeOutId))
+            for (const m of mappings) {
+              const out = outCodes.get(m.taxCodeOutId)
+              if (out) fiscalMap.set(m.taxCodeInId, out)
+            }
+          }
+        }
+      }
+
       let subtotalCents: bigint
       let taxCentsValue: bigint
       let lineCents: bigint[] | null = null
@@ -642,7 +679,8 @@ invoicesRouter.patch('/:id', validate(createInvoiceSchema.partial(), 'json'), as
       if (items) {
         lineCents = items.map((item) => lineAmountCents(String(item.quantity), String(item.unitPrice)))
         lineTaxCents = items.map((item, i) => {
-          const code = item.taxCodeId ? taxCodes.get(item.taxCodeId) : undefined
+          const code0 = item.taxCodeId ? taxCodes.get(item.taxCodeId) : undefined
+        const code = code0 ? (fiscalMap.get(code0.id) ?? code0) : undefined
           return taxCents(lineCents![i], code ? code.rate : nextTaxRate)
         })
         subtotalCents = sumCents(lineCents)
@@ -683,7 +721,8 @@ invoicesRouter.patch('/:id', validate(createInvoiceSchema.partial(), 'json'), as
         if (items.length > 0) {
           await tx.insert(invoiceItems).values(
             items.map((item, i) => {
-              const code = item.taxCodeId ? taxCodes.get(item.taxCodeId) : undefined
+              const code0 = item.taxCodeId ? taxCodes.get(item.taxCodeId) : undefined
+        const code = code0 ? (fiscalMap.get(code0.id) ?? code0) : undefined
               return {
                 invoiceId: id,
                 catalogItemId: item.catalogItemId || null,
@@ -1070,6 +1109,51 @@ invoicesRouter.post('/:id/payments', validate(recordPaymentSchema, 'json'), asyn
         sourceNumber: created.paymentNumber,
         lines: journalLines,
       })
+      // Pengakuan PPN skema kas prorata pembayaran efektif.
+      {
+        const cashRows = await tx.execute(sql`
+          select coalesce(sum(it.tax_amount), 0) as total
+          from invoice_items it
+          join finance_tax_codes tc on tc.id = it.tax_code_id and tc.cash_basis = true
+          where it.invoice_id = ${id}
+        `)
+        const cashBasisTaxTotal = toCents(String((cashRows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
+        if (cashBasisTaxTotal > 0n) {
+          await ensureDefaultAccounts(tx, tenant.tenantId)
+          const dRows = await tx.execute(sql`
+            select id from accounts where tenant_id = ${tenant.tenantId} and code = '2112' and is_active = true limit 1
+          `)
+          const deferredAccountId = (dRows as unknown as Array<Record<string, unknown>>)[0]?.id as string | undefined
+          if (!deferredAccountId) throw new JournalPostingError(400, 'Akun PPN Ditangguhkan (2112) tidak ditemukan/aktif')
+          const grandTarget = toCents(invoice.grand_total) - toCents(invoice.credited_amount ?? '0.00')
+          const paidEffAfter = paidEffBefore + amountCentsPre + discountCents
+          const targetRecognized = grandTarget > 0n ? divRoundHalfUp(cashBasisTaxTotal * paidEffAfter, grandTarget) : cashBasisTaxTotal
+          const cappedTarget = targetRecognized > cashBasisTaxTotal ? cashBasisTaxTotal : targetRecognized
+          const alreadyRows = await tx.execute(sql`
+            select coalesce(sum(jl.debit), 0) as total
+            from journal_lines jl
+            join journal_entries je on je.id = jl.journal_entry_id
+            where je.tenant_id = ${tenant.tenantId} and je.source_type = 'invoice_cash_tax' and je.source_number = ${invoice.invoice_number}
+              and jl.account_id = ${deferredAccountId} and je.reversal_of_id is null
+          `)
+          const alreadyRecognized = toCents(String((alreadyRows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
+          const recognizeNow = cappedTarget - alreadyRecognized
+          if (recognizeNow > 0n) {
+            await postJournalEntry(tx, tenant.tenantId, authUser.id, {
+              entryDate: payYmd,
+              sourceType: 'invoice_cash_tax',
+              sourceId: created.id,
+              sourceNumber: invoice.invoice_number,
+              memo: `Pengakuan PPN skema kas ${invoice.invoice_number}`,
+              lines: [
+                { accountId: deferredAccountId, debitCents: recognizeNow, description: `PPN skema kas diakui ${invoice.invoice_number}` },
+                { accountType: 'tax_payable', creditCents: recognizeNow, description: `PPN skema kas diakui ${invoice.invoice_number}` },
+              ],
+            })
+          }
+        }
+      }
+
       return created
     })
     await recordAudit(c, tenant.tenantId, {
@@ -1122,6 +1206,16 @@ invoicesRouter.post('/:id/payments/:paymentId/void', validate(voidPaymentSchema,
       await deallocateInstallments(tx, tenant.tenantId, id, toCents(updated.amount) + toCents(String((updated as any).discountAmount ?? '0.00')))
       await recomputeInvoiceBalance(tx, tenant.tenantId, id)
       // (pembayaran sebelum P2 tidak punya entri asal → tidak ada yang direversal).
+      const cashTaxEntry = await findEntryBySource(tx, tenant.tenantId, 'invoice_cash_tax', paymentId)
+      if (cashTaxEntry) {
+        await reverseJournalEntry(tx, tenant.tenantId, authUser.id, {
+          originalEntryId: cashTaxEntry.id,
+          sourceType: 'invoice_cash_tax_void',
+          sourceId: paymentId,
+          memo: 'Void pembayaran — reversal PPN skema kas',
+          entryDate: todayYmd(),
+        })
+      }
       const originalEntry = await findEntryBySource(tx, tenant.tenantId, 'invoice_payment', paymentId)
       if (originalEntry) {
         await reverseJournalEntry(tx, tenant.tenantId, authUser.id, {
@@ -1208,20 +1302,30 @@ invoicesRouter.post('/:id/status', validate(updateInvoiceStatusSchema, 'json'), 
       if (status === 'sent') {
         const grandCents = toCents(locked.grand_total)
         if (grandCents > 0n) {
-          const taxGroups = new Map<string, { taxCodeId: string | null; cents: bigint }>()
+          const taxGroups = new Map<string, { taxCodeId: string | null; cents: bigint; cashBasis: boolean }>()
           const itemRows = await tx
-            .select({ taxCodeId: invoiceItems.taxCodeId, taxCodeSnapshot: invoiceItems.taxCodeSnapshot, taxRateSnapshot: invoiceItems.taxRateSnapshot, taxAmount: invoiceItems.taxAmount })
+            .select({ taxCodeId: invoiceItems.taxCodeId, taxCodeSnapshot: invoiceItems.taxCodeSnapshot, taxRateSnapshot: invoiceItems.taxRateSnapshot, taxAmount: invoiceItems.taxAmount, cashBasis: financeTaxCodes.cashBasis })
             .from(invoiceItems)
+            .leftJoin(financeTaxCodes, eq(financeTaxCodes.id, invoiceItems.taxCodeId))
             .where(eq(invoiceItems.invoiceId, id))
           for (const it of itemRows) {
             const cents = toCents(it.taxAmount)
             if (cents <= 0n) continue
-            const key = `${it.taxCodeId ?? ''}|${it.taxCodeSnapshot ?? ''}|${it.taxRateSnapshot ?? ''}`
+            const key = `${it.taxCodeId ?? ''}|${it.taxCodeSnapshot ?? ''}|${it.taxRateSnapshot ?? ''}|${it.cashBasis ? 'cash' : 'accrual'}`
             const prev = taxGroups.get(key)
-            taxGroups.set(key, { taxCodeId: it.taxCodeId ?? null, cents: (prev?.cents ?? 0n) + cents })
+            taxGroups.set(key, { taxCodeId: it.taxCodeId ?? null, cents: (prev?.cents ?? 0n) + cents, cashBasis: Boolean(it.cashBasis) })
+          }
+          let deferredTaxAccountId: string | null = null
+          if ([...taxGroups.values()].some((g) => g.cashBasis)) {
+            await ensureDefaultAccounts(tx, tenant.tenantId)
+            const dRows = await tx.execute(sql`
+              select id from accounts where tenant_id = ${tenant.tenantId} and code = '2112' and is_active = true limit 1
+            `)
+            deferredTaxAccountId = (dRows as unknown as Array<Record<string, unknown>>)[0]?.id as string | undefined ?? null
+            if (!deferredTaxAccountId) throw new JournalPostingError(400, 'Akun PPN Ditangguhkan (2112) tidak ditemukan/aktif')
           }
           if (taxGroups.size === 0 && toCents(locked.tax_amount) > 0n) {
-            taxGroups.set('legacy', { taxCodeId: null, cents: toCents(locked.tax_amount) })
+            taxGroups.set('legacy', { taxCodeId: null, cents: toCents(locked.tax_amount), cashBasis: false })
           }
 
           const lines: Parameters<typeof postJournalEntry>[3]['lines'] = [
@@ -1232,7 +1336,11 @@ invoicesRouter.post('/:id/status', validate(updateInvoiceStatusSchema, 'json'), 
           }
           for (const g of taxGroups.values()) {
             if (g.cents > 0n) {
-              lines.push({ accountType: 'tax_payable', creditCents: g.cents, taxCodeId: g.taxCodeId, description: `PPN ${locked.invoice_number}` })
+              if (g.cashBasis) {
+                lines.push({ accountId: deferredTaxAccountId as string, creditCents: g.cents, taxCodeId: g.taxCodeId, description: `PPN skema kas ditangguhkan ${locked.invoice_number}` })
+              } else {
+                lines.push({ accountType: 'tax_payable', creditCents: g.cents, taxCodeId: g.taxCodeId, description: `PPN ${locked.invoice_number}` })
+              }
             }
           }
           await postJournalEntry(tx, tenant.tenantId, authUser.id, {

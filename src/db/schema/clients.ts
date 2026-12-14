@@ -36,6 +36,7 @@ export const clients = pgTable('clients', {
   taxId: varchar('tax_id', { length: 50 }),
   defaultPricelistId: uuid('default_pricelist_id'),
   creditLimit: decimal('credit_limit', { precision: 15, scale: 2 }),
+  fiscalPositionId: uuid('fiscal_position_id'),
   address: text('address'),
   billingEmail: varchar('billing_email', { length: 255 }),
 

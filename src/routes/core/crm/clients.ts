@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { eq, and, or, ilike, isNull, count, asc, desc, sql, type SQL } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
 import { db } from '../../../db'
-import { clients, clientActivities, clientInsights, clientTasks, clientWarranties, users, tenants, projects, invoices, bookings, quotations } from '../../../db/schema'
+import { fiscalPositions, clients, clientActivities, clientInsights, clientTasks, clientWarranties, users, tenants, projects, invoices, bookings, quotations } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
@@ -36,6 +36,9 @@ const createClientSchema = z.object({
   source: z.string().max(100).optional(),
   assignedTo: z.string().uuid().optional(),
   taxId: z.string().max(50).optional(),
+  fiscalPositionId: z.string().uuid().nullable().optional(),
+  creditLimit: z.string().regex(/^\d+(\.\d{1,2})?$/).nullable().optional(),
+  defaultPricelistId: z.string().uuid().nullable().optional(),
   address: z.string().optional(),
   billingEmail: z.string().email().optional(),
   mobile: z.string().max(20).optional(),
@@ -279,6 +282,11 @@ clientsRouter.post('/', validate(createClientSchema, 'json'), async (c) => {
   const tenant = c.get('tenant')
   const body = getValidated<typeof createClientSchema>(c, 'json')!
 
+  if (body.fiscalPositionId) {
+    const [fp] = await db.select().from(fiscalPositions)
+      .where(and(eq(fiscalPositions.id, body.fiscalPositionId), eq(fiscalPositions.tenantId, tenant.tenantId))).limit(1)
+    if (!fp) return c.json({ error: 'Fiscal position not found in this tenant' }, 404)
+  }
   const [client] = await db.insert(clients).values({
     ...body,
     tenantId: tenant.tenantId,
@@ -292,6 +300,11 @@ clientsRouter.patch('/:id', validate(updateClientSchema, 'json'), async (c) => {
   const { id } = c.req.param()
   const body = getValidated<typeof updateClientSchema>(c, 'json')!
 
+  if (body.fiscalPositionId) {
+    const [fp] = await db.select().from(fiscalPositions)
+      .where(and(eq(fiscalPositions.id, body.fiscalPositionId), eq(fiscalPositions.tenantId, tenant.tenantId))).limit(1)
+    if (!fp) return c.json({ error: 'Fiscal position not found in this tenant' }, 404)
+  }
   const [updated] = await db
     .update(clients)
     .set({ ...body, updatedAt: new Date() })

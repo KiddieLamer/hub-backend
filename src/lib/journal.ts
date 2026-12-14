@@ -33,6 +33,13 @@ const DEFAULT_ACCOUNTS: Array<{ code: string; name: string; type: AccountType }>
   { code: '1104', name: 'PPN Masukan', type: 'receivable' },
   { code: '6104', name: 'Beban Operasional', type: 'expense' },
   { code: '6105', name: 'Diskon Penjualan', type: 'expense' },
+  { code: '1105', name: 'Beban Ditangguhkan', type: 'receivable' },
+  { code: '2105', name: 'Hutang Bank', type: 'payable' },
+  { code: '2106', name: 'Pendapatan Ditangguhkan', type: 'payable' },
+  { code: '2112', name: 'PPN Ditangguhkan (skema kas)', type: 'tax_payable' },
+  { code: '6106', name: 'Beban Bunga', type: 'expense' },
+  { code: '6107', name: 'Beban Selisih Kurs', type: 'expense' },
+  { code: '4102', name: 'Pendapatan Selisih Kurs', type: 'revenue' },
 ]
 
 const ACCOUNT_TYPES: AccountType[] = ['receivable', 'cash', 'revenue', 'tax_payable', 'inventory', 'payable', 'expense']

@@ -1,9 +1,13 @@
 import { Hono } from 'hono'
+import { z } from 'zod'
 import { and, eq, isNull, sql } from 'drizzle-orm'
 import { db } from '../../../db'
-import { accounts, analyticAccounts, clients, tenants } from '../../../db/schema'
+import { accounts, analyticAccounts, clients, tenants, vendors, taxPayments } from '../../../db/schema'
+import { postJournalEntry, ensureDefaultAccounts, JournalPostingError } from '../../../lib/journal'
+import { recordAudit } from '../../../lib/audit'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
+import { validate, getValidated } from '../../../middleware/validate'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
 import { toCents, fromCents, sumCents } from '../../../lib/money'
 
@@ -896,4 +900,192 @@ reportsRouter.get('/aged-payables', async (c) => {
       buckets: Object.fromEntries(Object.entries(bucketTotals).map(([k, v]) => [k, fromCents(v)])),
     },
   })
+})
+
+// ── Tax return per periode (PPN terutang ala Odoo VAT report) ──
+async function taxNetForRange(tenantId: string, fromYmd: string | null, toYmdExclusive: string | null) {
+  const outRows = await db.execute(sql`
+    select coalesce(sum(it.tax_amount), 0) as total
+    from invoice_items it
+    join invoices i on i.id = it.invoice_id
+    where i.tenant_id = ${tenantId} and i.status not in ('draft', 'cancelled')
+      ${fromYmd ? sql`and i.issue_date >= ${fromYmd}` : sql``}
+      ${toYmdExclusive ? sql`and i.issue_date < ${toYmdExclusive}` : sql``}
+  `)
+  const posRows = await db.execute(sql`
+    select coalesce(sum(tax_amount - refunded_tax_amount), 0) as total
+    from pos_sales
+    where tenant_id = ${tenantId} and status in ('posted', 'partially_refunded', 'refunded')
+      ${fromYmd ? sql`and sold_at >= ${fromYmd}::timestamp` : sql``}
+      ${toYmdExclusive ? sql`and sold_at < ${toYmdExclusive}::timestamp` : sql``}
+  `)
+  const inRows = await db.execute(sql`
+    select coalesce(sum(bl.tax_amount), 0) as total
+    from vendor_bill_lines bl
+    join vendor_bills b on b.id = bl.bill_id
+    where b.tenant_id = ${tenantId} and b.status not in ('draft', 'cancelled')
+      ${fromYmd ? sql`and b.bill_date >= ${fromYmd}` : sql``}
+      ${toYmdExclusive ? sql`and b.bill_date < ${toYmdExclusive}` : sql``}
+  `)
+  const output = toCents(String((outRows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
+    + toCents(String((posRows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
+  const input = toCents(String((inRows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
+  return { output, input, net: output - input }
+}
+
+function periodBounds(period: string): { start: string; endExclusive: string } | null {
+  const m = /^(\d{4})-(\d{2})$/.exec(period)
+  if (!m) return null
+  const y = Number(m[1]); const mo = Number(m[2])
+  if (mo < 1 || mo > 12) return null
+  const start = `${m[1]}-${m[2]}-01`
+  const endExclusive = mo === 12 ? `${y + 1}-01-01` : `${m[1]}-${String(mo + 1).padStart(2, '0')}-01`
+  return { start, endExclusive }
+}
+
+reportsRouter.get('/tax-return', async (c) => {
+  const tenant = c.get('tenant')
+  const period = c.req.query('period') ?? new Date().toISOString().slice(0, 7)
+  const bounds = periodBounds(period)
+  if (!bounds) return c.json({ error: 'Parameter period harus YYYY-MM' }, 400)
+
+  const current = await taxNetForRange(tenant.tenantId, bounds.start, bounds.endExclusive)
+  const prior = await taxNetForRange(tenant.tenantId, null, bounds.start)
+  const priorPayRows = await db.execute(sql`
+    select coalesce(sum(amount), 0) as total from tax_payments
+    where tenant_id = ${tenant.tenantId} and period < ${period}
+  `)
+  const priorPayments = toCents(String((priorPayRows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
+  const currentPayRows = await db.execute(sql`
+    select coalesce(sum(amount), 0) as total from tax_payments
+    where tenant_id = ${tenant.tenantId} and period = ${period}
+  `)
+  const currentPayments = toCents(String((currentPayRows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
+  const whRows = await db.execute(sql`
+    select coalesce(sum(withholding_amount), 0) as total from vendor_bills
+    where tenant_id = ${tenant.tenantId} and status not in ('draft', 'cancelled')
+      and bill_date >= ${bounds.start} and bill_date < ${bounds.endExclusive}
+  `)
+  const withholding = toCents(String((whRows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
+  const carryoverIn = prior.net - priorPayments
+  const payableNow = carryoverIn + current.net - currentPayments
+  return c.json({
+    period,
+    outputTax: fromCents(current.output),
+    inputTax: fromCents(current.input),
+    netPeriod: fromCents(current.net),
+    withholdingCollected: fromCents(withholding),
+    carryoverIn: fromCents(carryoverIn),
+    paymentsCurrentPeriod: fromCents(currentPayments),
+    payableNow: fromCents(payableNow),
+    carryoverOut: payableNow < 0n ? fromCents(-payableNow) : '0.00',
+  })
+})
+
+reportsRouter.get('/tax-return/export', async (c) => {
+  const tenant = c.get('tenant')
+  const period = c.req.query('period') ?? new Date().toISOString().slice(0, 7)
+  const bounds = periodBounds(period)
+  if (!bounds) return c.json({ error: 'Parameter period harus YYYY-MM' }, 400)
+  const rows = await db.execute(sql`
+    select i.invoice_number, i.issue_date, cl.tax_id, cl.name as client_name,
+           (i.subtotal - i.discount_amount) as dpp, i.tax_amount as ppn
+    from invoices i
+    left join clients cl on cl.id = i.client_id
+    where i.tenant_id = ${tenant.tenantId} and i.invoice_type = 'invoice'
+      and i.status not in ('draft', 'cancelled')
+      and i.issue_date >= ${bounds.start} and i.issue_date < ${bounds.endExclusive}
+    order by i.issue_date, i.invoice_number
+  `)
+  const items = rows as unknown as Array<Record<string, unknown>>
+  const esc = (v: unknown) => {
+    const s = String(v ?? '')
+    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+  }
+  const csv = [
+    'Faktur,Tanggal,NPWP,Nama,DPP,PPN',
+    ...items.map((r) => [r.invoice_number, String(r.issue_date).slice(0, 10), r.tax_id ?? '', r.client_name ?? '', r.dpp, r.ppn].map(esc).join(',')),
+  ].join('\n')
+  c.header('Content-Type', 'text/csv; charset=utf-8')
+  c.header('Content-Disposition', `attachment; filename="tax-return-${period}.csv"`)
+  return c.text(csv)
+})
+
+reportsRouter.get('/withholding-certificates', async (c) => {
+  const tenant = c.get('tenant')
+  const period = c.req.query('period') ?? new Date().toISOString().slice(0, 7)
+  const bounds = periodBounds(period)
+  if (!bounds) return c.json({ error: 'Parameter period harus YYYY-MM' }, 400)
+  const rows = await db.execute(sql`
+    select b.bill_number, b.bill_date, b.withholding_rate, b.withholding_amount, v.company_name as vendor_name
+    from vendor_bills b
+    left join vendors v on v.id = b.vendor_id
+    where b.tenant_id = ${tenant.tenantId} and b.status not in ('draft', 'cancelled')
+      and b.withholding_amount > 0
+      and b.bill_date >= ${bounds.start} and b.bill_date < ${bounds.endExclusive}
+    order by b.bill_date, b.bill_number
+  `)
+  const items = rows as unknown as Array<Record<string, unknown>>
+  const total = items.reduce((a, r) => a + toCents(String(r.withholding_amount)), 0n)
+  return c.json({
+    period,
+    certificates: items.map((r) => ({
+      billNumber: String(r.bill_number),
+      billDate: String(r.bill_date).slice(0, 10),
+      vendorName: r.vendor_name != null ? String(r.vendor_name) : null,
+      withholdingRate: r.withholding_rate != null ? String(r.withholding_rate) : null,
+      withholdingAmount: String(r.withholding_amount),
+    })),
+    totalWithheld: fromCents(total),
+  })
+})
+
+const taxPaymentSchema = z.object({
+  period: z.string().regex(/^\d{4}-\d{2}$/),
+  amount: z.string().regex(/^\d+(\.\d{1,2})?$/),
+  paymentDate: z.string().optional(),
+  method: z.enum(['bank_transfer', 'payment_gateway', 'cheque', 'cash']).default('bank_transfer'),
+  reference: z.string().max(100).optional(),
+})
+
+reportsRouter.post('/tax-payments', validate(taxPaymentSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof taxPaymentSchema>(c, 'json')!
+  if (!periodBounds(body.period)) return c.json({ error: 'Format period harus YYYY-MM' }, 400)
+  try {
+    const saved = await db.transaction(async (tx) => {
+      await ensureDefaultAccounts(tx, tenant.tenantId)
+      const amountCents = toCents(body.amount)
+      if (amountCents <= 0n) throw new JournalPostingError(400, 'Nominal setoran pajak harus lebih besar dari 0')
+      const [row] = await tx.insert(taxPayments).values({
+        tenantId: tenant.tenantId,
+        period: body.period,
+        amount: fromCents(amountCents),
+        paymentDate: body.paymentDate ?? ymd(),
+        method: body.method,
+        reference: body.reference ?? null,
+        createdBy: authUser.id,
+      }).returning()
+      const payDate = body.paymentDate ?? ymd()
+      await postJournalEntry(tx, tenant.tenantId, authUser.id, {
+        entryDate: String(payDate).slice(0, 10),
+        sourceType: 'tax_payment',
+        sourceId: row.id,
+        memo: `Setoran PPN periode ${body.period}`,
+        lines: [
+          { accountType: 'tax_payable', debitCents: amountCents, description: `Setoran PPN ${body.period}` },
+          body.method === 'cash'
+            ? { accountType: 'cash' as const, creditCents: amountCents, description: `Setoran PPN ${body.period}` }
+            : { accountType: 'cash' as const, creditCents: amountCents, description: `Setoran PPN ${body.period}` },
+        ],
+      })
+      return row
+    })
+    await recordAudit(c, tenant.tenantId, { action: 'tax_payment.create', module: 'finance', recordId: saved.id, newValues: { period: saved.period, amount: saved.amount } })
+    return c.json({ taxPayment: saved }, 201)
+  } catch (err) {
+    if (err instanceof JournalPostingError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
 })

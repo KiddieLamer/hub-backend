@@ -39,6 +39,8 @@ export const journalEntries = pgTable('journal_entries', {
   reversalOfId: uuid('reversal_of_id').references((): AnyPgColumn => journalEntries.id, { onDelete: 'set null' }),
   reversedById: uuid('reversed_by_id').references((): AnyPgColumn => journalEntries.id, { onDelete: 'set null' }),
   memo: text('memo'),
+  prevHash: varchar('prev_hash', { length: 64 }),
+  entryHash: varchar('entry_hash', { length: 64 }),
   createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
