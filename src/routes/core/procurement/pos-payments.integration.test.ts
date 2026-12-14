@@ -1,0 +1,187 @@
+/**
+ * Regression test POS ala Odoo: split payment (tunai + QRIS),
+ * diskon per baris, jurnal per metode, closing sesi membaca porsi
+ * tunai dari tabel pembayaran, dan refund penuh (stok + jurnal
+ * reversal). Membutuhkan DATABASE_URL + JWT_SECRET; bila tidak
+ * ada, suite di-skip.
+ */
+import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { readFileSync, existsSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+(() => {
+  const envPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../../../.env')
+  if (!existsSync(envPath)) return
+  for (const line of readFileSync(envPath, 'utf8').split('\n')) {
+    const m = /^([A-Z_][A-Z0-9_]*)=(.*)$/.exec(line.trim())
+    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2]
+  }
+})()
+
+const hasDb = Boolean(process.env.DATABASE_URL && process.env.JWT_SECRET)
+
+describe.skipIf(!hasDb)('POS payments + discount + refund integration', () => {
+  let app: any
+  let db: any
+  let pgClient: any
+  let schema: any
+  let tenantId = ''
+  let otherTenantId = ''
+  let token = ''
+  let userId = ''
+  let itemId = ''
+  let sessionId = ''
+  let splitSaleId = ''
+
+  async function req(method: string, path: string, body?: unknown, tid = tenantId) {
+    const headers: Record<string, string> = { Authorization: `Bearer ${token}`, 'X-Tenant-ID': tid }
+    const init: RequestInit = { method, headers }
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json'
+      init.body = JSON.stringify(body)
+    }
+    const res = await app.request(path, init)
+    return { status: res.status, json: (await res.json().catch(() => ({}))) as any }
+  }
+
+  async function journalLinesFor(sourceType: string, sourceId: string) {
+    const { eq, and } = await import('drizzle-orm')
+    const [entry] = await db.select().from(schema.journalEntries)
+      .where(and(eq(schema.journalEntries.tenantId, tenantId), eq(schema.journalEntries.sourceType, sourceType), eq(schema.journalEntries.sourceId, sourceId)))
+      .limit(1)
+    if (!entry) return null
+    const lines = await db.select().from(schema.journalLines)
+      .where(eq(schema.journalLines.journalEntryId, entry.id))
+    return { entry, lines }
+  }
+
+  beforeAll(async () => {
+    const dbMod = await import('../../../db')
+    const schemaMod = await import('../../../db/schema')
+    const envMod = await import('../../../config/env')
+    const appMod = await import('../../../app')
+    const { SignJWT } = await import('jose')
+
+    db = dbMod.db
+    pgClient = dbMod.pgClient
+    schema = schemaMod
+    app = appMod.default
+
+    const stamp = Date.now().toString(36)
+    const [tenant] = await db.insert(schema.tenants).values({ name: 'POS Pay', slug: `pospay-${stamp}` }).returning()
+    tenantId = tenant.id
+    const [other] = await db.insert(schema.tenants).values({ name: 'POS Pay Other', slug: `pospay-other-${stamp}` }).returning()
+    otherTenantId = other.id
+
+    const [user] = await db.insert(schema.users).values({
+      email: `pospay-${stamp}@test.local`, passwordHash: 'x', fullName: 'Kasir Pay',
+      platformRole: 'hub-admin', status: 'active', currentTenantId: tenantId,
+    }).returning()
+    userId = user.id
+    await db.insert(schema.tenantMembers).values({ tenantId, userId, role: 'admin' })
+
+    token = await new SignJWT({}).setProtectedHeader({ alg: 'HS256' }).setSubject(userId)
+      .setIssuedAt().setExpirationTime('1h')
+      .sign(new TextEncoder().encode(envMod.env.JWT_SECRET))
+
+    const item = await req('POST', '/api/catalog/items', {
+      itemCode: 'POSPAY-ITEM', name: 'Barang Bayar', type: 'item', price: 25000, costPrice: 15000,
+      unit: 'pcs', isTrackInventory: true, stockQuantity: 20,
+    })
+    expect(item.status).toBe(201)
+    itemId = item.json.item.id
+
+    const created = await req('POST', '/api/pos-sessions', { openingCash: '50000.00' })
+    expect(created.status).toBe(201)
+    sessionId = created.json.session.id
+    expect((await req('POST', `/api/pos-sessions/${sessionId}/open`)).status).toBe(200)
+  }, 90000)
+
+  afterAll(async () => {
+    try {
+      const { eq } = await import('drizzle-orm')
+      if (tenantId) await db.delete(schema.tenants).where(eq(schema.tenants.id, tenantId)).catch(() => {})
+      if (otherTenantId) await db.delete(schema.tenants).where(eq(schema.tenants.id, otherTenantId)).catch(() => {})
+      if (userId) await db.delete(schema.users).where(eq(schema.users.id, userId)).catch(() => {})
+    } finally {
+      await pgClient?.end().catch(() => {})
+    }
+  }, 30000)
+
+  it('split payment + diskon 10%: total bersih, payments tercatat, jurnal Dr tunai 30000 + QRIS 15000 / Cr pendapatan 45000', async () => {
+    // 2 x 25000 = 50000 gross; diskon 10% = 5000; neto 45000.
+    const sale = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 2, discountPct: 10 }],
+      payments: [
+        { method: 'cash', amount: '30000.00' },
+        { method: 'qris', amount: '15000.00' },
+      ],
+    })
+    expect(sale.status).toBe(201)
+    expect(sale.json.posSale.total).toBe('45000.00')
+    expect(sale.json.posSale.paymentMethod).toBe('split')
+    splitSaleId = sale.json.posSale.id
+
+    const detail = await req('GET', `/api/pos-sales/${splitSaleId}`)
+    expect(detail.status).toBe(200)
+    expect(detail.json.lines[0]).toMatchObject({ itemName: 'Barang Bayar', discountPct: 10, discountAmount: '5000.00' })
+    const pays = (detail.json.payments as any[]).map((p) => ({ method: p.method, amount: p.amount })).sort((a, b) => a.method.localeCompare(b.method))
+    expect(pays).toEqual([
+      { method: 'cash', amount: '30000.00' },
+      { method: 'qris', amount: '15000.00' },
+    ])
+
+    const journal = await journalLinesFor('pos_sale', splitSaleId)
+    expect(journal).toBeTruthy()
+    const debits = journal!.lines.filter((l: any) => Number(l.debit) > 0).map((l: any) => Number(l.debit)).sort((a: number, b: number) => b - a)
+    // 30000 tunai + 15000 QRIS + 30000 HPP (2 x 15000)
+    expect(debits).toEqual([30000, 30000, 15000])
+    const credits = journal!.lines.filter((l: any) => Number(l.credit) > 0).map((l: any) => Number(l.credit)).sort((a: number, b: number) => b - a)
+    expect(credits).toEqual([45000, 30000])
+  }, 60000)
+
+  it('jumlah pembayaran tidak sama dengan total ditolak 400', async () => {
+    const bad = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      payments: [{ method: 'cash', amount: '9999.00' }],
+    })
+    expect(bad.status).toBe(400)
+  }, 30000)
+
+  it('closing preview: ekspektasi kas hanya dari porsi tunai (50000 + 30000)', async () => {
+    const preview = await req('GET', `/api/pos-sessions/${sessionId}/closing-preview`)
+    expect(preview.status).toBe(200)
+    expect(preview.json.defaultCashDetails.expectedCash).toBe('80000.00')
+    expect(preview.json.nonCashPaymentMethods).toEqual([
+      { name: 'qris', count: 1, amount: '15000.00' },
+    ])
+  }, 30000)
+
+  it('refund penuh: stok kembali 20, status refunded, jurnal reversal terbit, refund kedua 409', async () => {
+    const before = await req('GET', `/api/catalog/items/${itemId}`)
+    expect(before.json.item.stockQuantity).toBe(18)
+
+    const refunded = await req('POST', `/api/pos-sales/${splitSaleId}/refund`, { reason: 'Uji refund' })
+    expect(refunded.status).toBe(200)
+    expect(refunded.json.posSale.status).toBe('refunded')
+
+    const after = await req('GET', `/api/catalog/items/${itemId}`)
+    expect(after.json.item.stockQuantity).toBe(20)
+
+    const journal = await journalLinesFor('pos_sale_refund', splitSaleId)
+    expect(journal).toBeTruthy()
+    const debits = journal!.lines.filter((l: any) => Number(l.debit) > 0).map((l: any) => Number(l.debit)).sort((a: number, b: number) => b - a)
+    expect(debits).toEqual([45000, 30000])
+
+    const again = await req('POST', `/api/pos-sales/${splitSaleId}/refund`, {})
+    expect(again.status).toBe(409)
+  }, 60000)
+
+  it('isolasi tenant: sale tenant lain tidak terbaca dan tidak bisa direfund (404)', async () => {
+    const read = await req('GET', `/api/pos-sales/${splitSaleId}`, undefined, otherTenantId)
+    expect(read.status).toBe(404)
+    const refund = await req('POST', `/api/pos-sales/${splitSaleId}/refund`, {}, otherTenantId)
+    expect(refund.status).toBe(404)
+  }, 30000)
+})

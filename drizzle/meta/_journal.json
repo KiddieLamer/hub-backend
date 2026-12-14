@@ -407,6 +407,13 @@
       "when": 1797262238566,
       "tag": "0057_v1_payroll_attachments",
       "breakpoints": true
+    },
+    {
+      "idx": 58,
+      "version": "7",
+      "when": 1797265235551,
+      "tag": "0058_v1_pos_split_payment",
+      "breakpoints": true
     }
   ]
 }

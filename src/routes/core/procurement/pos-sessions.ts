@@ -54,10 +54,15 @@ async function lockSession(tx: Tx, tenantId: string, id: string): Promise<Locked
 }
 
 async function cashSalesTotalCents(tx: Tx, tenantId: string, sessionId: string): Promise<bigint> {
+  // Porsi tunai per penjualan: baris pembayaran tunai (split payment),
+  // fallback header payment_method untuk penjualan lama tanpa baris.
   const rows = await tx.execute(sql`
-    select coalesce(sum(total), 0) as total from pos_sales
-    where tenant_id = ${tenantId} and session_id = ${sessionId}
-      and status = 'posted' and payment_method = 'cash'
+    select coalesce(sum(coalesce(
+        (select sum(pay.amount) from pos_sale_payments pay where pay.pos_sale_id = s.id and pay.method = 'cash'),
+        case when s.payment_method = 'cash' and not exists (select 1 from pos_sale_payments pay where pay.pos_sale_id = s.id) then s.total else 0 end
+      )), 0) as total
+    from pos_sales s
+    where s.tenant_id = ${tenantId} and s.session_id = ${sessionId} and s.status = 'posted'
   `)
   return toCents(String((rows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
 }
@@ -148,10 +153,13 @@ posSessionsRouter.get('/:id', async (c) => {
 
   const agg = await db.execute(sql`
     select count(*)::int as sale_count,
-           coalesce(sum(total), 0) as total_all,
-           coalesce(sum(total) filter (where payment_method = 'cash'), 0) as total_cash
-    from pos_sales
-    where tenant_id = ${tenant.tenantId} and session_id = ${id} and status = 'posted'
+           coalesce(sum(s.total), 0) as total_all,
+           coalesce(sum(coalesce(
+        (select sum(pay.amount) from pos_sale_payments pay where pay.pos_sale_id = s.id and pay.method = 'cash'),
+        case when s.payment_method = 'cash' and not exists (select 1 from pos_sale_payments pay where pay.pos_sale_id = s.id) then s.total else 0 end
+      )), 0) as total_cash
+    from pos_sales s
+    where s.tenant_id = ${tenant.tenantId} and s.session_id = ${id} and s.status = 'posted'
   `)
   const row = (agg as unknown as Array<Record<string, unknown>>)[0] ?? {}
   return c.json({
@@ -173,25 +181,39 @@ posSessionsRouter.get('/:id/closing-preview', async (c) => {
   if (!session) return c.json({ error: 'POS session not found' }, 404)
 
   const totals = await db.execute(sql`
-    select coalesce(sum(total), 0) as total_all,
-           coalesce(sum(total) filter (where payment_method = 'cash'), 0) as total_cash,
+    select coalesce(sum(s.total), 0) as total_all,
+           coalesce(sum(coalesce(
+        (select sum(pay.amount) from pos_sale_payments pay where pay.pos_sale_id = s.id and pay.method = 'cash'),
+        case when s.payment_method = 'cash' and not exists (select 1 from pos_sale_payments pay where pay.pos_sale_id = s.id) then s.total else 0 end
+      )), 0) as total_cash,
            count(*)::int as sale_count
-    from pos_sales
-    where tenant_id = ${tenant.tenantId} and session_id = ${id} and status = 'posted'
+    from pos_sales s
+    where s.tenant_id = ${tenant.tenantId} and s.session_id = ${id} and s.status = 'posted'
   `)
   const t = (totals as unknown as Array<Record<string, unknown>>)[0] ?? {}
   const byMethod = await db.execute(sql`
-    select payment_method, count(*)::int as count, coalesce(sum(total), 0) as total
-    from pos_sales
-    where tenant_id = ${tenant.tenantId} and session_id = ${id} and status = 'posted'
-    group by payment_method
-    order by payment_method
+    select method as payment_method, count(*)::int as count, coalesce(sum(amount), 0) as total from (
+      select p.method as method, p.amount as amount
+      from pos_sale_payments p
+      join pos_sales s on s.id = p.pos_sale_id
+      where s.tenant_id = ${tenant.tenantId} and s.session_id = ${id} and s.status = 'posted'
+      union all
+      select s.payment_method, s.total
+      from pos_sales s
+      where s.tenant_id = ${tenant.tenantId} and s.session_id = ${id} and s.status = 'posted'
+        and not exists (select 1 from pos_sale_payments p where p.pos_sale_id = s.id)
+    ) x
+    group by method
+    order by method
   `)
   const moves = await db.execute(sql`
-    select sale_number, total, payment_method from pos_sales
-    where tenant_id = ${tenant.tenantId} and session_id = ${id} and status = 'posted'
-      and payment_method = 'cash'
-    order by sold_at, sale_number
+    select s.sale_number, coalesce(
+        (select sum(pay.amount) from pos_sale_payments pay where pay.pos_sale_id = s.id and pay.method = 'cash'),
+        case when s.payment_method = 'cash' and not exists (select 1 from pos_sale_payments pay where pay.pos_sale_id = s.id) then s.total else 0 end
+      ) as amount
+    from pos_sales s
+    where s.tenant_id = ${tenant.tenantId} and s.session_id = ${id} and s.status = 'posted'
+    order by s.sold_at, s.sale_number
     limit 100
   `)
   const expectedCents = toCents(String(session.openingCash)) + toCents(String(t.total_cash ?? '0.00'))
@@ -203,9 +225,11 @@ posSessionsRouter.get('/:id/closing-preview', async (c) => {
       opening: String(session.openingCash),
       paymentAmount: String(t.total_cash ?? '0.00'),
       expectedCash: fromCents(expectedCents),
-      moves: (moves as unknown as Array<Record<string, unknown>>).map((m) => ({
-        saleNumber: String(m.sale_number), amount: String(m.total),
-      })),
+      moves: (moves as unknown as Array<Record<string, unknown>>)
+        .filter((m) => String(m.amount) !== '0.00' && Number(m.amount) > 0)
+        .map((m) => ({
+          saleNumber: String(m.sale_number), amount: String(m.amount),
+        })),
     },
     nonCashPaymentMethods: (byMethod as unknown as Array<Record<string, unknown>>)
       .filter((m) => String(m.payment_method) !== 'cash')

@@ -8,10 +8,11 @@ import { tenantMiddleware, type TenantVariables } from '../../../middleware/tena
 import { validate, getValidated } from '../../../middleware/validate'
 import { platformScopeGuard } from '../../../lib/platform-scope'
 import { applyStockMovement, consumeReservation, StockError } from '../../../lib/stock'
-import { stockReservations, posSales, posSaleLines, posSessions, clients } from '../../../db/schema'
+import { stockReservations, posSales, posSaleLines, posSalePayments, posSessions, clients, catalogItems } from '../../../db/schema'
 import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { postJournalEntry, ensureDefaultAccounts, JournalPostingError } from '../../../lib/journal'
-import { fromCents, lineAmountCents } from '../../../lib/money'
+import { fromCents, toCents, lineAmountCents } from '../../../lib/money'
+import { recordAuditTx } from '../../../lib/audit'
 
 type Variables = AuthVariables & TenantVariables
 
@@ -26,19 +27,42 @@ posSalesRouter.use('*', tenantMiddleware)
 posSalesRouter.use('*', platformScopeGuard('/api/pos-sales', (c) => c.json({ posSales: [], total: 0 })))
 posSalesRouter.use('*', requireModuleAccess('procurement:read', 'procurement:write'))
 
+const paymentMethods = ['cash', 'transfer', 'qris', 'card'] as const
+type PaymentMethod = (typeof paymentMethods)[number]
+
 const checkoutSchema = z.object({
   items: z.array(z.object({
     catalogItemId: z.string().uuid(),
     quantity: z.number().int().positive(),
     reservationId: z.string().uuid().nullable().optional(),
     locationId: z.string().uuid().nullable().optional(),
+    discountPct: z.number().int().min(0).max(100).optional(),
   })).min(1),
-  paymentMethod: z.enum(['cash', 'transfer', 'qris', 'card']).default('cash'),
+  paymentMethod: z.enum(paymentMethods).default('cash'),
+  payments: z.array(z.object({
+    method: z.enum(paymentMethods),
+    amount: z.string().regex(/^\d+(\.\d{1,2})?$/),
+  })).min(1).max(8).optional(),
   clientId: z.string().uuid().nullable().optional(),
   sessionId: z.string().uuid().nullable().optional(),
 })
 
+function auditMeta(c: any) {
+  return { ipAddress: c.req.header('x-forwarded-for') ?? null, userAgent: c.req.header('user-agent') ?? null }
+}
+
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+async function resolveAccountIdByCode(tx: Tx, tenantId: string, code: string): Promise<string> {
+  const rows = await tx.execute(sql`
+    select id from accounts
+    where tenant_id = ${tenantId} and code = ${code} and is_active = true
+    limit 1
+  `)
+  const id = (rows as unknown as Array<Record<string, unknown>>)[0]?.id as string | undefined
+  if (!id) throw new JournalPostingError(400, `Akun ${code} tidak ditemukan/aktif`)
+  return id
+}
 
 async function resolveCogsAccountId(tx: Tx, tenantId: string): Promise<string> {
   await ensureDefaultAccounts(tx, tenantId)
@@ -57,14 +81,15 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
   const authUser = c.get('user')
   const body = getValidated<typeof checkoutSchema>(c, 'json')!
 
-  // Gabungkan baris duplikat per item+reservasi+lokasi sebelum mutasi.
-  type Agg = { catalogItemId: string; quantity: number; reservationId: string | null; locationId: string | null }
+  // Gabungkan baris duplikat per item+reservasi+lokasi+diskon sebelum mutasi.
+  type Agg = { catalogItemId: string; quantity: number; reservationId: string | null; locationId: string | null; discountPct: number }
   const aggregated = new Map<string, Agg>()
   for (const item of body.items) {
-    const key = `${item.catalogItemId}|${item.reservationId ?? ''}|${item.locationId ?? ''}`
+    const discountPct = item.discountPct ?? 0
+    const key = `${item.catalogItemId}|${item.reservationId ?? ''}|${item.locationId ?? ''}|${discountPct}`
     const prev = aggregated.get(key)
     if (prev) prev.quantity += item.quantity
-    else aggregated.set(key, { catalogItemId: item.catalogItemId, quantity: item.quantity, reservationId: item.reservationId ?? null, locationId: item.locationId ?? null })
+    else aggregated.set(key, { catalogItemId: item.catalogItemId, quantity: item.quantity, reservationId: item.reservationId ?? null, locationId: item.locationId ?? null, discountPct })
   }
 
   try {
@@ -103,13 +128,16 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
       }
 
       const saleNumber = await nextDocumentNumber(tx, tenant.tenantId, 'pos_sale', new Date())
+      const headerMethod: string = body.payments && body.payments.length > 1
+        ? 'split'
+        : (body.payments?.[0]?.method ?? body.paymentMethod)
       const [sale] = await tx.insert(posSales).values({
         tenantId: tenant.tenantId,
         saleNumber,
         clientId: body.clientId ?? null,
         sessionId,
         soldBy: authUser.id,
-        paymentMethod: body.paymentMethod,
+        paymentMethod: headerMethod,
         total: '0.00',
       }).returning()
 
@@ -120,16 +148,21 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
       for (const entry of aggregated.values()) {
         // Snapshot harga/biaya dari master terkunci (harga klien tidak diterima).
         const itemRows = await tx.execute(sql`
-          select id, price, cost_price, is_track_inventory from catalog_items
+          select id, name, price, cost_price, is_track_inventory from catalog_items
           where id = ${entry.catalogItemId} and tenant_id = ${tenant.tenantId}
           for update
         `)
         const item = (itemRows as unknown as Array<Record<string, unknown>>)[0] as
-          | { id: string; price: string; cost_price: string; is_track_inventory: boolean }
+          | { id: string; name: string; price: string; cost_price: string; is_track_inventory: boolean }
           | undefined
         if (!item) throw new StockError(404, 'Catalog item not found')
 
-        const lineTotal = lineAmountCents(entry.quantity, String(item.price))
+        const grossCents = lineAmountCents(entry.quantity, String(item.price))
+        // Diskon baris (% integer): dibulatkan half-up ke sen terdekat.
+        const discountCents = entry.discountPct > 0
+          ? (grossCents * BigInt(entry.discountPct) + 50n) / 100n
+          : 0n
+        const lineTotal = grossCents - discountCents
         revenueCents += lineTotal
         if (item.is_track_inventory) {
           cogsCents += lineAmountCents(entry.quantity, String(item.cost_price))
@@ -187,6 +220,9 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
           quantity: entry.quantity,
           unitPrice: String(item.price),
           unitCost: String(item.cost_price),
+          itemName: String(item.name ?? ''),
+          discountPct: entry.discountPct,
+          discountAmount: fromCents(discountCents),
         })
       }
 
@@ -194,11 +230,34 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
         .set({ total: fromCents(revenueCents) })
         .where(eq(posSales.id, sale.id))
 
-      // Jurnal penjualan (P2-c): Dr Kas / Cr Pendapatan sebesar total; relief
-      // HPP hanya untuk item terlacak. Total nol (semua harga 0) tidak
-      // memposting jurnal — penjualan tetap tercatat sebagai ledger.
+      // Pembayaran: eksplisit per metode (split ala Odoo) atau tunggal
+      // dari paymentMethod lama. Jumlah pembayaran harus sama persis
+      // dengan total bersih (sesudah diskon baris).
+      const paymentRows: Array<{ method: PaymentMethod; amountCents: bigint }> = body.payments
+        ? body.payments.map((pay) => ({ method: pay.method, amountCents: toCents(pay.amount) }))
+        : [{ method: body.paymentMethod, amountCents: revenueCents }]
+      const paymentsTotal = paymentRows.reduce((acc, pay) => acc + pay.amountCents, 0n)
+      if (paymentsTotal !== revenueCents) {
+        throw new StockError(400, `Jumlah pembayaran (${fromCents(paymentsTotal)}) harus sama dengan total (${fromCents(revenueCents)})`)
+      }
+      for (const pay of paymentRows) {
+        await tx.insert(posSalePayments).values({
+          tenantId: tenant.tenantId,
+          posSaleId: sale.id,
+          method: pay.method,
+          amount: fromCents(pay.amountCents),
+        })
+      }
+
+      // Jurnal penjualan (P2-c): Dr per metode pembayaran (tunai ke akun
+      // kas, lainnya ke 1001 Kas & Bank) / Cr Pendapatan sebesar total;
+      // relief HPP hanya untuk item terlacak. Total nol (semua harga 0
+      // atau diskon 100%) tidak memposting jurnal.
       if (revenueCents > 0n) {
         const cogsAccountId = cogsCents > 0n ? await resolveCogsAccountId(tx, tenant.tenantId) : null
+        const bankAccountId = paymentRows.some((pay) => pay.method !== 'cash')
+          ? await resolveAccountIdByCode(tx, tenant.tenantId, '1001')
+          : null
         await postJournalEntry(tx, tenant.tenantId, authUser.id, {
           entryDate: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date()),
           sourceType: 'pos_sale',
@@ -206,7 +265,9 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
           sourceNumber: saleNumber,
           memo: `Penjualan POS ${saleNumber}`,
           lines: [
-            { accountType: 'cash', debitCents: revenueCents, description: `POS ${saleNumber}` },
+            ...paymentRows.filter((pay) => pay.amountCents > 0n).map((pay) => pay.method === 'cash'
+              ? { accountType: 'cash' as const, debitCents: pay.amountCents, description: `POS ${saleNumber} · tunai` }
+              : { accountId: bankAccountId as string, debitCents: pay.amountCents, description: `POS ${saleNumber} · ${pay.method}` }),
             { accountType: 'revenue', creditCents: revenueCents, description: `POS ${saleNumber}` },
             ...(cogsCents > 0n
               ? [
@@ -219,7 +280,10 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
       }
 
       return {
-        posSale: { id: sale.id, saleNumber, total: fromCents(revenueCents) },
+        posSale: {
+          id: sale.id, saleNumber, total: fromCents(revenueCents), paymentMethod: headerMethod,
+          payments: paymentRows.map((pay) => ({ method: pay.method, amount: fromCents(pay.amountCents) })),
+        },
         movements,
         totalItems: movements.reduce((s, m) => s + m.quantity, 0),
       }
@@ -251,5 +315,107 @@ posSalesRouter.get('/:id', async (c) => {
   if (!sale) return c.json({ error: 'POS sale not found' }, 404)
   const lines = await db.select().from(posSaleLines)
     .where(and(eq(posSaleLines.posSaleId, id), eq(posSaleLines.tenantId, tenant.tenantId)))
-  return c.json({ posSale: sale, lines })
+  const payments = await db.select().from(posSalePayments)
+    .where(and(eq(posSalePayments.posSaleId, id), eq(posSalePayments.tenantId, tenant.tenantId)))
+  const effectivePayments = payments.length > 0
+    ? payments
+    : [{ method: sale.paymentMethod, amount: sale.total }]
+  return c.json({ posSale: sale, lines, payments: effectivePayments })
+})
+
+const refundSchema = z.object({ reason: z.string().max(500).optional() })
+
+/**
+ * Refund penjualan penuh (ala Odoo refund): stok kembali via movement
+ * in_refund, jurnal reversal dokumen asli (Dr Pendapatan / Cr kas-bank
+ * per metode asal; HPP dibalik Dr Persediaan / Cr 6102), status sale
+ * menjadi refunded sehingga keluar dari hitungan closing sesi posted.
+ */
+posSalesRouter.post('/:id/refund', validate(refundSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const { id } = c.req.param()
+  const body = getValidated<typeof refundSchema>(c, 'json')!
+  try {
+    const result = await db.transaction(async (tx) => {
+      const rows = await tx.execute(sql`
+        select id, sale_number, status, total, payment_method from pos_sales
+        where id = ${id} and tenant_id = ${tenant.tenantId}
+        for update
+      `)
+      const sale = (rows as unknown as Array<Record<string, unknown>>)[0] as
+        | { id: string; sale_number: string; status: string; total: string; payment_method: string }
+        | undefined
+      if (!sale) throw new StockError(404, 'POS sale not found')
+      if (sale.status !== 'posted') throw new StockError(409, `Penjualan berstatus ${sale.status} tidak dapat direfund`)
+
+      const lines = await tx.select().from(posSaleLines)
+        .where(and(eq(posSaleLines.posSaleId, id), eq(posSaleLines.tenantId, tenant.tenantId)))
+      const payments = await tx.select().from(posSalePayments)
+        .where(and(eq(posSalePayments.posSaleId, id), eq(posSalePayments.tenantId, tenant.tenantId)))
+      const effectivePayments = payments.length > 0
+        ? payments.map((pay) => ({ method: pay.method as PaymentMethod, amountCents: toCents(pay.amount) }))
+        : [{ method: sale.payment_method as PaymentMethod, amountCents: toCents(sale.total) }]
+
+      let cogsReversedCents = 0n
+      for (const line of lines) {
+        await applyStockMovement(tx, tenant.tenantId, {
+          itemId: line.catalogItemId,
+          delta: line.quantity,
+          locationId: line.locationId ?? undefined,
+          movementType: 'in_refund',
+          performedBy: authUser.id,
+          notes: `Refund POS ${sale.sale_number}`,
+        })
+        const [item] = await tx.select({ isTrackInventory: catalogItems.isTrackInventory })
+          .from(catalogItems)
+          .where(and(eq(catalogItems.id, line.catalogItemId), eq(catalogItems.tenantId, tenant.tenantId)))
+          .limit(1)
+        if (item?.isTrackInventory) cogsReversedCents += lineAmountCents(line.quantity, String(line.unitCost))
+      }
+
+      const totalCents = toCents(sale.total)
+      if (totalCents > 0n) {
+        const cogsAccountId = cogsReversedCents > 0n ? await resolveCogsAccountId(tx, tenant.tenantId) : null
+        const hasNonCash = effectivePayments.some((pay) => pay.method !== 'cash')
+        const bankAccountId = hasNonCash ? await resolveAccountIdByCode(tx, tenant.tenantId, '1001') : null
+        await postJournalEntry(tx, tenant.tenantId, authUser.id, {
+          entryDate: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date()),
+          sourceType: 'pos_sale_refund',
+          sourceId: sale.id,
+          sourceNumber: sale.sale_number,
+          memo: `Refund POS ${sale.sale_number}${body.reason ? ` — ${body.reason}` : ''}`,
+          lines: [
+            { accountType: 'revenue', debitCents: totalCents, description: `Refund POS ${sale.sale_number}` },
+            ...effectivePayments.filter((pay) => pay.amountCents > 0n).map((pay) => pay.method === 'cash'
+              ? { accountType: 'cash' as const, creditCents: pay.amountCents, description: `Refund POS ${sale.sale_number} · tunai` }
+              : { accountId: bankAccountId as string, creditCents: pay.amountCents, description: `Refund POS ${sale.sale_number} · ${pay.method}` }),
+            ...(cogsReversedCents > 0n
+              ? [
+                  { accountType: 'inventory' as const, debitCents: cogsReversedCents, description: `Refund HPP POS ${sale.sale_number}` },
+                  { accountId: cogsAccountId as string, creditCents: cogsReversedCents, description: `Refund HPP POS ${sale.sale_number}` },
+                ]
+              : []),
+          ],
+        })
+      }
+
+      const [updated] = await tx.update(posSales)
+        .set({ status: 'refunded' })
+        .where(eq(posSales.id, sale.id))
+        .returning()
+
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_sale.refund', module: 'procurement', recordId: sale.id,
+        oldValues: { status: 'posted', total: sale.total },
+        newValues: { status: 'refunded', reason: body.reason ?? null, lines: lines.length },
+      }, auditMeta(c))
+      return { posSale: updated }
+    })
+    return c.json(result)
+  } catch (err) {
+    if (err instanceof StockError) return c.json({ error: err.message }, err.status)
+    if (err instanceof JournalPostingError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
 })

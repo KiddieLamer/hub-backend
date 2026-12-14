@@ -44,8 +44,29 @@ export const posSaleLines = pgTable('pos_sale_lines', {
   quantity: integer('quantity').notNull(),
   unitPrice: decimal('unit_price', { precision: 15, scale: 2 }).notNull(),
   unitCost: decimal('unit_cost', { precision: 15, scale: 2 }).default('0.00').notNull(),
+  itemName: varchar('item_name', { length: 255 }).default('').notNull(),
+  discountPct: integer('discount_pct').default(0).notNull(),
+  discountAmount: decimal('discount_amount', { precision: 15, scale: 2 }).default('0.00').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+})
+
+/**
+ * Pembayaran per metode (split payment ala Odoo POS): satu penjualan
+ * dapat dibayar tunai + QRIS + transfer sekaligus. Header pos_sales
+ * tetap menyimpan metode utama ('split' bila >1) untuk kompatibilitas;
+ * closing sesi membaca tabel ini (fallback ke header untuk penjualan
+ * lama tanpa baris pembayaran).
+ */
+export const posSalePayments = pgTable('pos_sale_payments', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  posSaleId: uuid('pos_sale_id').references(() => posSales.id, { onDelete: 'cascade' }).notNull(),
+  method: varchar('method', { length: 30 }).notNull(), // cash | transfer | qris | card
+  amount: decimal('amount', { precision: 15, scale: 2 }).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 })
 
 export type PosSaleLine = typeof posSaleLines.$inferSelect
 export type NewPosSaleLine = typeof posSaleLines.$inferInsert
+export type PosSalePayment = typeof posSalePayments.$inferSelect
+export type NewPosSalePayment = typeof posSalePayments.$inferInsert
