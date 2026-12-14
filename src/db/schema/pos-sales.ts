@@ -6,7 +6,7 @@ import { catalogItems } from './catalog-items'
 import { catalogLocations } from './catalog-locations'
 import { stockReservations } from './stock-reservations'
 import { stockMovements } from './stock-movements'
-import { posSessions } from './pos-sessions'
+import { posSessions, posTables } from './pos-sessions'
 
 /**
  * P1-c/P2-c — ledger penjualan POS. Checkout menulis sale + lines +
@@ -25,6 +25,9 @@ export const posSales = pgTable('pos_sales', {
   note: varchar('note', { length: 500 }).default('').notNull(),
   invoiceId: uuid('invoice_id'),
   total: decimal('total', { precision: 15, scale: 2 }).default('0.00').notNull(),
+  taxAmount: decimal('tax_amount', { precision: 15, scale: 2 }).default('0.00').notNull(),
+  taxRate: decimal('tax_rate', { precision: 5, scale: 2 }),
+  tableId: uuid('table_id').references(() => posTables.id, { onDelete: 'set null' }),
   status: varchar('status', { length: 20 }).default('posted').notNull(),
   soldAt: timestamp('sold_at').defaultNow().notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),

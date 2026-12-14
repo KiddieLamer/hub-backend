@@ -245,6 +245,71 @@ describe.skipIf(!hasDb)('POS payments + discount + refund integration', () => {
     expect(again.status).toBe(409)
   }, 60000)
 
+  it('config POS: default retail tanpa PPN; meja ditolak saat floor plan mati', async () => {
+    const cfg = await req('GET', '/api/pos-sessions/config')
+    expect(cfg.status).toBe(200)
+    expect(cfg.json.config.businessType).toBe('retail')
+    expect(cfg.json.config.taxEnabled).toBe(false)
+    expect(cfg.json.config.enableFloorPlan).toBe(false)
+
+    const table = await req('POST', '/api/pos-sessions/tables', { name: 'Meja Uji', seats: 4 })
+    expect(table.status).toBe(201)
+
+    const withTable = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      paymentMethod: 'cash',
+      tableId: table.json.table.id,
+    })
+    expect(withTable.status).toBe(400)
+  }, 60000)
+
+  it('PPN aktif + resto floor plan: checkout 25000 menjadi total 27750 dengan kredit pajak 2750; meja tersimpan; retail memaksa floor plan mati', async () => {
+    const patched = await req('PATCH', '/api/pos-sessions/config', {
+      taxEnabled: true, taxRate: '11.00', businessType: 'restaurant', enableFloorPlan: true,
+    })
+    expect(patched.status).toBe(200)
+    expect(patched.json.config).toMatchObject({ taxEnabled: true, businessType: 'restaurant', enableFloorPlan: true })
+
+    const tables = await req('GET', '/api/pos-sessions/tables')
+    expect(tables.status).toBe(200)
+    expect(tables.json.tables.length).toBeGreaterThan(0)
+    const tableId = tables.json.tables[0].id
+
+    const mismatch = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      payments: [{ method: 'cash', amount: '25000.00' }],
+      tableId,
+    })
+    expect(mismatch.status).toBe(400)
+
+    const sale = await req('POST', '/api/pos-sales', {
+      items: [{ catalogItemId: itemId, quantity: 1 }],
+      payments: [{ method: 'cash', amount: '27750.00' }],
+      tableId,
+    })
+    expect(sale.status).toBe(201)
+    expect(sale.json.posSale.total).toBe('27750.00')
+    expect(sale.json.posSale.subtotal).toBe('25000.00')
+    expect(sale.json.posSale.taxAmount).toBe('2750.00')
+    expect(sale.json.posSale.tableId).toBe(tableId)
+
+    const journal = await journalLinesFor('pos_sale', sale.json.posSale.id)
+    const credits = journal!.lines.filter((l: any) => Number(l.credit) > 0).map((l: any) => Number(l.credit)).sort((a: number, b: number) => b - a)
+    expect(credits).toContain(2750)
+    expect(credits).toContain(25000)
+
+    const detail = await req('GET', `/api/pos-sales/${sale.json.posSale.id}`)
+    expect(detail.json.posSale.soldByName).toBeTruthy()
+
+    const backRetail = await req('PATCH', '/api/pos-sessions/config', { businessType: 'retail' })
+    expect(backRetail.status).toBe(200)
+    expect(backRetail.json.config.enableFloorPlan).toBe(false)
+
+    const otherTables = await req('GET', '/api/pos-sessions/tables', undefined, otherTenantId)
+    if (otherTables.status === 200) expect(otherTables.json.tables).toHaveLength(0)
+    else expect([403, 404]).toContain(otherTables.status)
+  }, 90000)
+
   it('isolasi tenant: sale tenant lain tidak terbaca dan tidak bisa direfund (404)', async () => {
     const read = await req('GET', `/api/pos-sales/${splitSaleId}`, undefined, otherTenantId)
     expect(read.status).toBe(404)

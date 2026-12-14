@@ -8,7 +8,7 @@ import { tenantMiddleware, type TenantVariables } from '../../../middleware/tena
 import { validate, getValidated } from '../../../middleware/validate'
 import { platformScopeGuard } from '../../../lib/platform-scope'
 import { applyStockMovement, consumeReservation, StockError } from '../../../lib/stock'
-import { stockReservations, posSales, posSaleLines, posSalePayments, posSessions, clients, catalogItems, invoices, invoiceItems } from '../../../db/schema'
+import { stockReservations, posSales, posSaleLines, posSalePayments, posSessions, clients, catalogItems, invoices, invoiceItems, posConfigs, posTables, financeTaxCodes, tenants, users } from '../../../db/schema'
 import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { postJournalEntry, ensureDefaultAccounts, JournalPostingError } from '../../../lib/journal'
 import { fromCents, toCents, lineAmountCents } from '../../../lib/money'
@@ -40,6 +40,7 @@ const checkoutSchema = z.object({
     unitPriceOverride: z.string().regex(/^\d+(\.\d{1,2})?$/).optional(),
   })).min(1),
   note: z.string().max(500).optional(),
+  tableId: z.string().uuid().nullable().optional(),
   paymentMethod: z.enum(paymentMethods).default('cash'),
   payments: z.array(z.object({
     method: z.enum(paymentMethods),
@@ -64,6 +65,26 @@ async function resolveAccountIdByCode(tx: Tx, tenantId: string, code: string): P
   const id = (rows as unknown as Array<Record<string, unknown>>)[0]?.id as string | undefined
   if (!id) throw new JournalPostingError(400, `Akun ${code} tidak ditemukan/aktif`)
   return id
+}
+
+async function ensurePosConfig(tx: Tx, tenantId: string) {
+  const [existing] = await tx.select().from(posConfigs).where(eq(posConfigs.tenantId, tenantId)).limit(1)
+  if (existing) return existing
+  const [row] = await tx.insert(posConfigs).values({ tenantId }).returning()
+  return row
+}
+
+async function resolveEffectiveTaxRate(tx: Tx, tenantId: string, cfg: { taxRate: string | null }): Promise<string> {
+  if (cfg.taxRate !== null && cfg.taxRate !== undefined) return String(cfg.taxRate)
+  const [tenant] = await tx.select({ defaultSaleTaxId: tenants.defaultSaleTaxId }).from(tenants)
+    .where(eq(tenants.id, tenantId)).limit(1)
+  if (tenant?.defaultSaleTaxId) {
+    const [code] = await tx.select({ rate: financeTaxCodes.rate }).from(financeTaxCodes)
+      .where(and(eq(financeTaxCodes.id, tenant.defaultSaleTaxId), eq(financeTaxCodes.tenantId, tenantId)))
+      .limit(1)
+    if (code) return String(code.rate)
+  }
+  return '11.00'
 }
 
 async function resolveCogsAccountId(tx: Tx, tenantId: string): Promise<string> {
@@ -130,6 +151,15 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
         sessionId = sRow.id
       }
 
+      const posCfg = await ensurePosConfig(tx, tenant.tenantId)
+      if (body.tableId) {
+        if (!posCfg.enableFloorPlan) throw new StockError(400, 'Floor plan tidak aktif di pengaturan POS')
+        const [table] = await tx.select().from(posTables)
+          .where(and(eq(posTables.id, body.tableId), eq(posTables.tenantId, tenant.tenantId), eq(posTables.isActive, true)))
+          .limit(1)
+        if (!table) throw new StockError(404, 'Meja tidak ditemukan di tenant ini')
+      }
+
       const saleNumber = await nextDocumentNumber(tx, tenant.tenantId, 'pos_sale', new Date())
       const headerMethod: string = body.payments && body.payments.length > 1
         ? 'split'
@@ -142,6 +172,7 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
         soldBy: authUser.id,
         paymentMethod: headerMethod,
         note: body.note ?? '',
+        tableId: body.tableId ?? null,
         total: '0.00',
       }).returning()
 
@@ -241,8 +272,21 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
         })
       }
 
+      // PPN POS (opsional per tenant): pajak dihitung dari neto sesudah
+      // diskon baris; hanya bila config.taxEnabled. Tarif efektif:
+      // override config → tax code default penjualan tenant → 11%.
+      const effectiveTaxRate = posCfg.taxEnabled ? await resolveEffectiveTaxRate(tx, tenant.tenantId, posCfg) : null
+      const taxCents = effectiveTaxRate !== null
+        ? (revenueCents * toCents(effectiveTaxRate) + 5000n) / 10000n
+        : 0n
+      const grandCents = revenueCents + taxCents
+
       await tx.update(posSales)
-        .set({ total: fromCents(revenueCents) })
+        .set({
+          total: fromCents(grandCents),
+          taxAmount: fromCents(taxCents),
+          taxRate: effectiveTaxRate,
+        })
         .where(eq(posSales.id, sale.id))
 
       // Pembayaran: eksplisit per metode (split ala Odoo) atau tunggal
@@ -252,8 +296,8 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
         ? body.payments.map((pay) => ({ method: pay.method, amountCents: toCents(pay.amount) }))
         : [{ method: body.paymentMethod, amountCents: revenueCents }]
       const paymentsTotal = paymentRows.reduce((acc, pay) => acc + pay.amountCents, 0n)
-      if (paymentsTotal !== revenueCents) {
-        throw new StockError(400, `Jumlah pembayaran (${fromCents(paymentsTotal)}) harus sama dengan total (${fromCents(revenueCents)})`)
+      if (paymentsTotal !== grandCents) {
+        throw new StockError(400, `Jumlah pembayaran (${fromCents(paymentsTotal)}) harus sama dengan total (${fromCents(grandCents)})`)
       }
       for (const pay of paymentRows) {
         await tx.insert(posSalePayments).values({
@@ -268,7 +312,7 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
       // kas, lainnya ke 1001 Kas & Bank) / Cr Pendapatan sebesar total;
       // relief HPP hanya untuk item terlacak. Total nol (semua harga 0
       // atau diskon 100%) tidak memposting jurnal.
-      if (revenueCents > 0n) {
+      if (grandCents > 0n) {
         const cogsAccountId = cogsCents > 0n ? await resolveCogsAccountId(tx, tenant.tenantId) : null
         const bankAccountId = paymentRows.some((pay) => pay.method !== 'cash')
           ? await resolveAccountIdByCode(tx, tenant.tenantId, '1001')
@@ -283,7 +327,8 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
             ...paymentRows.filter((pay) => pay.amountCents > 0n).map((pay) => pay.method === 'cash'
               ? { accountType: 'cash' as const, debitCents: pay.amountCents, description: `POS ${saleNumber} · tunai` }
               : { accountId: bankAccountId as string, debitCents: pay.amountCents, description: `POS ${saleNumber} · ${pay.method}` }),
-            { accountType: 'revenue', creditCents: revenueCents, description: `POS ${saleNumber}` },
+            ...(revenueCents > 0n ? [{ accountType: 'revenue' as const, creditCents: revenueCents, description: `POS ${saleNumber}` }] : []),
+            ...(taxCents > 0n ? [{ accountType: 'tax_payable' as const, creditCents: taxCents, description: `PPN POS ${saleNumber}` }] : []),
             ...(cogsCents > 0n
               ? [
                   { accountId: cogsAccountId as string, debitCents: cogsCents, description: `HPP POS ${saleNumber}` },
@@ -296,7 +341,9 @@ posSalesRouter.post('/', validate(checkoutSchema, 'json'), async (c) => {
 
       return {
         posSale: {
-          id: sale.id, saleNumber, total: fromCents(revenueCents), paymentMethod: headerMethod, note: body.note ?? '',
+          id: sale.id, saleNumber, total: fromCents(grandCents), subtotal: fromCents(revenueCents),
+          taxAmount: fromCents(taxCents), taxRate: effectiveTaxRate, tableId: body.tableId ?? null,
+          paymentMethod: headerMethod, note: body.note ?? '',
           payments: paymentRows.map((pay) => ({ method: pay.method, amount: fromCents(pay.amountCents) })),
         },
         movements,
@@ -335,7 +382,9 @@ posSalesRouter.get('/:id', async (c) => {
   const effectivePayments = payments.length > 0
     ? payments
     : [{ method: sale.paymentMethod, amount: sale.total }]
-  return c.json({ posSale: sale, lines, payments: effectivePayments })
+  const [cashier] = await db.select({ fullName: users.fullName }).from(users)
+    .where(eq(users.id, sale.soldBy)).limit(1)
+  return c.json({ posSale: { ...sale, soldByName: cashier?.fullName ?? null }, lines, payments: effectivePayments })
 })
 
 const refundSchema = z.object({ reason: z.string().max(500).optional() })
@@ -354,12 +403,12 @@ posSalesRouter.post('/:id/refund', validate(refundSchema, 'json'), async (c) => 
   try {
     const result = await db.transaction(async (tx) => {
       const rows = await tx.execute(sql`
-        select id, sale_number, status, total, payment_method from pos_sales
+        select id, sale_number, status, total, payment_method, tax_amount from pos_sales
         where id = ${id} and tenant_id = ${tenant.tenantId}
         for update
       `)
       const sale = (rows as unknown as Array<Record<string, unknown>>)[0] as
-        | { id: string; sale_number: string; status: string; total: string; payment_method: string }
+        | { id: string; sale_number: string; status: string; total: string; payment_method: string; tax_amount: string }
         | undefined
       if (!sale) throw new StockError(404, 'POS sale not found')
       if (sale.status !== 'posted') throw new StockError(409, `Penjualan berstatus ${sale.status} tidak dapat direfund`)
@@ -401,7 +450,8 @@ posSalesRouter.post('/:id/refund', validate(refundSchema, 'json'), async (c) => 
           sourceNumber: sale.sale_number,
           memo: `Refund POS ${sale.sale_number}${body.reason ? ` — ${body.reason}` : ''}`,
           lines: [
-            { accountType: 'revenue', debitCents: totalCents, description: `Refund POS ${sale.sale_number}` },
+            ...(totalCents - toCents(sale.tax_amount ?? '0.00') > 0n ? [{ accountType: 'revenue' as const, debitCents: totalCents - toCents(sale.tax_amount ?? '0.00'), description: `Refund POS ${sale.sale_number}` }] : []),
+            ...(toCents(sale.tax_amount ?? '0.00') > 0n ? [{ accountType: 'tax_payable' as const, debitCents: toCents(sale.tax_amount ?? '0.00'), description: `Refund PPN POS ${sale.sale_number}` }] : []),
             ...effectivePayments.filter((pay) => pay.amountCents > 0n).map((pay) => pay.method === 'cash'
               ? { accountType: 'cash' as const, creditCents: pay.amountCents, description: `Refund POS ${sale.sale_number} · tunai` }
               : { accountId: bankAccountId as string, creditCents: pay.amountCents, description: `Refund POS ${sale.sale_number} · ${pay.method}` }),
@@ -449,12 +499,12 @@ posSalesRouter.post('/:id/invoice', async (c) => {
   try {
     const result = await db.transaction(async (tx) => {
       const rows = await tx.execute(sql`
-        select id, sale_number, status, total, client_id, invoice_id from pos_sales
+        select id, sale_number, status, total, client_id, invoice_id, tax_amount, tax_rate from pos_sales
         where id = ${id} and tenant_id = ${tenant.tenantId}
         for update
       `)
       const sale = (rows as unknown as Array<Record<string, unknown>>)[0] as
-        | { id: string; sale_number: string; status: string; total: string; client_id: string | null; invoice_id: string | null }
+        | { id: string; sale_number: string; status: string; total: string; client_id: string | null; invoice_id: string | null; tax_amount: string; tax_rate: string | null }
         | undefined
       if (!sale) throw new StockError(404, 'POS sale not found')
       if (sale.status !== 'posted') throw new StockError(409, `Penjualan berstatus ${sale.status} tidak dapat dijadikan invoice`)
@@ -480,9 +530,9 @@ posSalesRouter.post('/:id/invoice', async (c) => {
         issueDate: today,
         dueDate,
         status: 'draft',
-        subtotal: fromCents(totalCents),
-        taxRate: '0.00',
-        taxAmount: '0.00',
+        subtotal: fromCents(totalCents - toCents(sale.tax_amount ?? '0.00')),
+        taxRate: sale.tax_rate ?? '0.00',
+        taxAmount: String(sale.tax_amount ?? '0.00'),
         discountAmount: '0.00',
         grandTotal: fromCents(totalCents),
         notes: `Dari POS ${sale.sale_number}`,

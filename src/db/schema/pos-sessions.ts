@@ -1,4 +1,4 @@
-import { pgTable, uuid, varchar, decimal, timestamp, boolean, unique, uniqueIndex } from 'drizzle-orm/pg-core'
+import { pgTable, uuid, varchar, decimal, timestamp, boolean, unique, uniqueIndex, integer } from 'drizzle-orm/pg-core'
 import { sql } from 'drizzle-orm'
 import { tenants } from './tenants'
 import { users } from './users'
@@ -13,6 +13,10 @@ export const posConfigs = pgTable('pos_configs', {
   id: uuid('id').defaultRandom().primaryKey(),
   tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
   cashRoundingIncrement: decimal('cash_rounding_increment', { precision: 15, scale: 2 }).default('0.00').notNull(),
+  taxEnabled: boolean('tax_enabled').default(false).notNull(),
+  taxRate: decimal('tax_rate', { precision: 5, scale: 2 }),
+  businessType: varchar('business_type', { length: 20 }).default('retail').notNull(),
+  enableFloorPlan: boolean('enable_floor_plan').default(false).notNull(),
   differenceAccountId: uuid('difference_account_id').references(() => accounts.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
@@ -67,3 +71,18 @@ export const posCashMovements = pgTable('pos_cash_movements', {
 
 export type PosCashMovement = typeof posCashMovements.$inferSelect
 export type NewPosCashMovement = typeof posCashMovements.$inferInsert
+
+/** Meja resto (floor plan): hanya dipakai bila config.enableFloorPlan. */
+export const posTables = pgTable('pos_tables', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  name: varchar('name', { length: 100 }).notNull(),
+  seats: integer('seats').default(0).notNull(),
+  sortOrder: integer('sort_order').default(0).notNull(),
+  isActive: boolean('is_active').default(true).notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+})
+
+export type PosTable = typeof posTables.$inferSelect
+export type NewPosTable = typeof posTables.$inferInsert

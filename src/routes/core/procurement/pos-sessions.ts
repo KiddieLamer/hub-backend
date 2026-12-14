@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { eq, and, desc, sql } from 'drizzle-orm'
 import { db } from '../../../db'
-import { posSessions, posConfigs, posSales, posCashMovements } from '../../../db/schema'
+import { posSessions, posConfigs, posSales, posCashMovements, posTables, financeTaxCodes, tenants } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
@@ -74,6 +74,27 @@ async function cashMovementsNetCents(tx: Tx, tenantId: string, sessionId: string
     where tenant_id = ${tenantId} and session_id = ${sessionId}
   `)
   return toCents(String((rows as unknown as Array<Record<string, unknown>>)[0]?.net ?? '0.00'))
+}
+
+async function ensurePosConfig(tx: Tx, tenantId: string) {
+  const [existing] = await tx.select().from(posConfigs).where(eq(posConfigs.tenantId, tenantId)).limit(1)
+  if (existing) return existing
+  const [row] = await tx.insert(posConfigs).values({ tenantId }).returning()
+  return row
+}
+
+/** Tarif efektif: override config → tax code default penjualan tenant → 11%. */
+async function resolveEffectiveTaxRate(tx: Tx, tenantId: string, cfg: { taxRate: string | null }): Promise<string> {
+  if (cfg.taxRate !== null && cfg.taxRate !== undefined) return String(cfg.taxRate)
+  const [tenant] = await tx.select({ defaultSaleTaxId: tenants.defaultSaleTaxId }).from(tenants)
+    .where(eq(tenants.id, tenantId)).limit(1)
+  if (tenant?.defaultSaleTaxId) {
+    const [code] = await tx.select({ rate: financeTaxCodes.rate }).from(financeTaxCodes)
+      .where(and(eq(financeTaxCodes.id, tenant.defaultSaleTaxId), eq(financeTaxCodes.tenantId, tenantId)))
+      .limit(1)
+    if (code) return String(code.rate)
+  }
+  return '11.00'
 }
 
 const moneyString = z.string().regex(/^\d+(\.\d{1,2})?$/, 'Nominal harus desimal skala-2')
@@ -151,6 +172,121 @@ posSessionsRouter.get('/', async (c) => {
     .limit(limit)
   return c.json({ sessions: rows, total: rows.length })
 })
+
+// ── Pengaturan POS per-tenant (PPN opsional, jenis usaha, floor plan) ──
+const posConfigSchema = z.object({
+  taxEnabled: z.boolean().optional(),
+  taxRate: z.string().regex(/^\d{1,3}(\.\d{1,2})?$/).nullable().optional(),
+  businessType: z.enum(['retail', 'restaurant']).optional(),
+  enableFloorPlan: z.boolean().optional(),
+})
+
+posSessionsRouter.get('/config', async (c) => {
+  const tenant = c.get('tenant')
+  const cfg = await db.transaction(async (tx) => ensurePosConfig(tx, tenant.tenantId))
+  const effectiveTaxRate = await db.transaction(async (tx) => resolveEffectiveTaxRate(tx, tenant.tenantId, cfg))
+  return c.json({ config: { ...cfg, effectiveTaxRate } })
+})
+
+posSessionsRouter.patch('/config', validate(posConfigSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof posConfigSchema>(c, 'json')!
+  try {
+    const updated = await db.transaction(async (tx) => {
+      const cfg = await ensurePosConfig(tx, tenant.tenantId)
+      const nextBusinessType = body.businessType ?? cfg.businessType
+      const [out] = await tx.update(posConfigs).set({
+        ...(body.taxEnabled !== undefined ? { taxEnabled: body.taxEnabled } : {}),
+        ...(body.taxRate !== undefined ? { taxRate: body.taxRate } : {}),
+        ...(body.businessType !== undefined ? { businessType: body.businessType } : {}),
+        // Floor plan hanya untuk resto; retail selalu mematikannya.
+        enableFloorPlan: nextBusinessType === 'restaurant' && (body.enableFloorPlan ?? cfg.enableFloorPlan),
+        updatedAt: new Date(),
+      }).where(eq(posConfigs.tenantId, tenant.tenantId)).returning()
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_config.update', module: 'procurement', recordId: out.id,
+        oldValues: { taxEnabled: cfg.taxEnabled, taxRate: cfg.taxRate, businessType: cfg.businessType, enableFloorPlan: cfg.enableFloorPlan },
+        newValues: { taxEnabled: out.taxEnabled, taxRate: out.taxRate, businessType: out.businessType, enableFloorPlan: out.enableFloorPlan },
+      }, auditMeta(c))
+      const effectiveTaxRate = await resolveEffectiveTaxRate(tx, tenant.tenantId, out)
+      return { ...out, effectiveTaxRate }
+    })
+    return c.json({ config: updated })
+  } catch (e) {
+    if (e instanceof SessionError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
+})
+
+// ── Meja resto (floor plan) ──
+const posTableSchema = z.object({
+  name: z.string().min(1).max(100),
+  seats: z.number().int().min(0).max(100).default(0),
+  sortOrder: z.number().int().min(0).max(10000).optional(),
+})
+
+posSessionsRouter.get('/tables', async (c) => {
+  const tenant = c.get('tenant')
+  const rows = await db.select().from(posTables)
+    .where(and(eq(posTables.tenantId, tenant.tenantId), eq(posTables.isActive, true)))
+    .orderBy(posTables.sortOrder, posTables.name)
+  return c.json({ tables: rows, total: rows.length })
+})
+
+posSessionsRouter.post('/tables', validate(posTableSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof posTableSchema>(c, 'json')!
+  try {
+    const saved = await db.transaction(async (tx) => {
+      await ensurePosConfig(tx, tenant.tenantId)
+      const [row] = await tx.insert(posTables).values({
+        tenantId: tenant.tenantId,
+        name: body.name.trim(),
+        seats: body.seats,
+        sortOrder: body.sortOrder ?? 0,
+      }).returning()
+      await recordAuditTx(tx, tenant.tenantId, authUser.id, {
+        action: 'pos_table.create', module: 'procurement', recordId: row.id,
+        newValues: { name: row.name, seats: row.seats },
+      }, auditMeta(c))
+      return row
+    })
+    return c.json({ table: saved }, 201)
+  } catch (e) {
+    if (e instanceof SessionError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
+})
+
+posSessionsRouter.patch('/tables/:id', async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
+  const body = (await c.req.json().catch(() => ({}))) as { name?: string; seats?: number; sortOrder?: number; isActive?: boolean }
+  const [existing] = await db.select().from(posTables)
+    .where(and(eq(posTables.id, id), eq(posTables.tenantId, tenant.tenantId))).limit(1)
+  if (!existing) return c.json({ error: 'Table not found' }, 404)
+  const [updated] = await db.update(posTables).set({
+    ...(body.name !== undefined ? { name: String(body.name).slice(0, 100) } : {}),
+    ...(body.seats !== undefined ? { seats: Math.max(0, Math.floor(Number(body.seats) || 0)) } : {}),
+    ...(body.sortOrder !== undefined ? { sortOrder: Math.max(0, Math.floor(Number(body.sortOrder) || 0)) } : {}),
+    ...(body.isActive !== undefined ? { isActive: Boolean(body.isActive) } : {}),
+    updatedAt: new Date(),
+  }).where(eq(posTables.id, id)).returning()
+  return c.json({ table: updated })
+})
+
+posSessionsRouter.delete('/tables/:id', async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
+  const [existing] = await db.select().from(posTables)
+    .where(and(eq(posTables.id, id), eq(posTables.tenantId, tenant.tenantId))).limit(1)
+  if (!existing) return c.json({ error: 'Table not found' }, 404)
+  await db.update(posTables).set({ isActive: false, updatedAt: new Date() }).where(eq(posTables.id, id))
+  return c.json({ message: 'Table deactivated' })
+})
+
 
 posSessionsRouter.get('/:id', async (c) => {
   const tenant = c.get('tenant')
