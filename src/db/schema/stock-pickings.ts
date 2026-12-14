@@ -1,4 +1,4 @@
-import { pgTable, uuid, varchar, integer, date, timestamp, unique } from 'drizzle-orm/pg-core'
+import { pgTable, uuid, varchar, integer, date, timestamp, unique, jsonb } from 'drizzle-orm/pg-core'
 import { tenants } from './tenants'
 import { users } from './users'
 import { catalogItems } from './catalog-items'
@@ -45,6 +45,9 @@ export const stockPickingMoves = pgTable('stock_picking_moves', {
   quantityDemand: integer('quantity_demand').notNull(),
   quantityReserved: integer('quantity_reserved').default(0).notNull(),
   quantityDone: integer('quantity_done').default(0).notNull(),
+  lotCode: varchar('lot_code', { length: 100 }),
+  serialNumbers: jsonb('serial_numbers').$type<string[]>().default([]).notNull(),
+  lotAllocations: jsonb('lot_allocations').$type<Array<{ lotId: string; lotCode: string; quantity: number }>>().default([]).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 })

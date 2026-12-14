@@ -14,6 +14,7 @@ export const catalogItems = pgTable('catalog_items', {
   costPrice: decimal('cost_price', { precision: 15, scale: 2 }).default('0.00').notNull(),
   unit: varchar('unit', { length: 50 }).default('pcs').notNull(),
   isTrackInventory: boolean('is_track_inventory').default(false).notNull(),
+  trackSerial: boolean('track_serial').default(false).notNull(),
   stockQuantity: integer('stock_quantity').default(0).notNull(),
   minQty: integer('min_qty'),
   maxQty: integer('max_qty'),

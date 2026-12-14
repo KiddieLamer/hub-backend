@@ -393,6 +393,13 @@
       "when": 1797259040070,
       "tag": "0055_v1_replenishment_rules",
       "breakpoints": true
+    },
+    {
+      "idx": 56,
+      "version": "7",
+      "when": 1797259835827,
+      "tag": "0056_v1_serial_lot_tracking",
+      "breakpoints": true
     }
   ]
 }

@@ -1,8 +1,8 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { eq, and, desc, sql } from 'drizzle-orm'
+import { eq, and, desc, or, isNull, asc, sql } from 'drizzle-orm'
 import { db } from '../../../db'
-import { stockPickings, stockPickingMoves, catalogItems, catalogLocations, clients , quotations } from '../../../db/schema'
+import { stockPickings, stockPickingMoves, catalogItems, catalogLocations, clients, quotations, stockLots } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
@@ -37,6 +37,8 @@ function auditMeta(c: any) {
 type MoveRow = {
   id: string; catalogItemId: string; sourceLocationId: string | null; destinationLocationId: string | null
   reservationId: string | null; quantityDemand: number; quantityReserved: number; quantityDone: number
+  lotCode: string | null; serialNumbers: string[] | null
+  lotAllocations: Array<{ lotId: string; lotCode: string; quantity: number }> | null
 }
 
 function computeState(picking: { cancelledAt: string | null }, moves: MoveRow[]): string {
@@ -92,6 +94,8 @@ const createPickingSchema = z.object({
     quantity: z.number().int().positive(),
     sourceLocationId: z.string().uuid().nullable().optional(),
     destinationLocationId: z.string().uuid().nullable().optional(),
+    lotCode: z.string().max(100).optional(),
+    serialNumbers: z.array(z.string().min(1).max(100)).max(1000).optional(),
   })).min(1),
 })
 
@@ -119,7 +123,7 @@ pickingsRouter.post('/', validate(createPickingSchema, 'json'), async (c) => {
 
       const itemIds = [...new Set(body.lines.map((l) => l.catalogItemId))]
       const items = await tx.select({
-        id: catalogItems.id, isTrackInventory: catalogItems.isTrackInventory, itemCode: catalogItems.itemCode,
+        id: catalogItems.id, isTrackInventory: catalogItems.isTrackInventory, trackSerial: catalogItems.trackSerial, itemCode: catalogItems.itemCode,
       }).from(catalogItems).where(and(
         sql`${catalogItems.id} in ${itemIds}`,
         eq(catalogItems.tenantId, tenant.tenantId),
@@ -127,6 +131,21 @@ pickingsRouter.post('/', validate(createPickingSchema, 'json'), async (c) => {
       if (items.length !== itemIds.length) throw new PickingError(404, 'Catalog item not found in this tenant')
       for (const it of items) {
         if (!it.isTrackInventory) throw new PickingError(400, `Item ${it.itemCode} tidak terlacak stok`)
+      }
+      const itemById = new Map(items.map((i) => [i.id, i]))
+      const seenSerials = new Set<string>()
+      for (const l of body.lines) {
+        const it = itemById.get(l.catalogItemId)!
+        if (it.trackSerial) {
+          const serials = l.serialNumbers ?? []
+          if (serials.length !== l.quantity) {
+            throw new PickingError(400, `Item ${it.itemCode} terlacak serial: isi ${l.quantity} nomor seri`)
+          }
+          for (const sn of serials) {
+            if (seenSerials.has(sn)) throw new PickingError(400, `Nomor seri ${sn} duplikat dalam picking ini`)
+            seenSerials.add(sn)
+          }
+        }
       }
 
       const locationIds = [...new Set(body.lines.flatMap((l) => [l.sourceLocationId, l.destinationLocationId]).filter(Boolean) as string[])]
@@ -168,6 +187,8 @@ pickingsRouter.post('/', validate(createPickingSchema, 'json'), async (c) => {
         sourceLocationId: l.sourceLocationId ?? null,
         destinationLocationId: l.destinationLocationId ?? null,
         quantityDemand: l.quantity,
+        lotCode: l.lotCode ?? null,
+        serialNumbers: l.serialNumbers ?? [],
       })))
 
       await recordAuditTx(tx, tenant.tenantId, authUser.id, {
@@ -293,6 +314,83 @@ pickingsRouter.post('/:id/validate', validate(validatePickingSchema, 'json'), as
         throw new PickingError(409, 'Check Availability harus dijalankan sebelum Validate')
       }
 
+      type LotAlloc = { lotId: string; lotCode: string; quantity: number }
+      const itemFlags = new Map<string, { trackSerial: boolean }>()
+      {
+        const ids = [...new Set(locked.moves.map((m) => m.catalogItemId))]
+        const flagRows = await tx.select({ id: catalogItems.id, trackSerial: catalogItems.trackSerial }).from(catalogItems)
+          .where(and(eq(catalogItems.tenantId, tenant.tenantId), sql`${catalogItems.id} in ${ids}`))
+        for (const r of flagRows) itemFlags.set(r.id, { trackSerial: r.trackSerial })
+      }
+      const upsertLotQty = async (itemId: string, locationId: string | null, lotCode: string, serialNumber: string | null, delta: number) => {
+        const conds = [
+          eq(stockLots.tenantId, tenant.tenantId), eq(stockLots.itemId, itemId), eq(stockLots.lotCode, lotCode),
+          serialNumber ? eq(stockLots.serialNumber, serialNumber) : isNull(stockLots.serialNumber),
+          locationId ? eq(stockLots.locationId, locationId) : isNull(stockLots.locationId),
+        ]
+        const [existing] = await tx.select().from(stockLots).where(and(...conds)).limit(1)
+        if (existing) {
+          const newQty = existing.quantity + delta
+          await tx.update(stockLots).set({ quantity: newQty, updatedAt: new Date() }).where(eq(stockLots.id, existing.id))
+          return { ...existing, quantity: newQty }
+        }
+        const [row] = await tx.insert(stockLots).values({
+          tenantId: tenant.tenantId, itemId, locationId, lotCode, serialNumber, quantity: delta,
+        }).returning()
+        return row
+      }
+      const receiveLots = async (move: (typeof locked.moves)[number], doneNow: number): Promise<LotAlloc[]> => {
+        const allocs: LotAlloc[] = [...((move.lotAllocations as LotAlloc[] | null) ?? [])]
+        const item = itemFlags.get(move.catalogItemId)
+        if (item?.trackSerial) {
+          const serials = ((move.serialNumbers as string[] | null) ?? []).slice(allocs.length, allocs.length + doneNow)
+          if (serials.length < doneNow) throw new PickingError(400, 'Nomor seri belum lengkap untuk validasi ini')
+          for (const sn of serials) {
+            const lot = await upsertLotQty(move.catalogItemId, move.destinationLocationId ?? null, sn, sn, 1)
+            allocs.push({ lotId: lot.id, lotCode: sn, quantity: 1 })
+          }
+        } else {
+          const lotCode = move.lotCode || `BATCH-${locked.picking.pickingNumber}`
+          const lot = await upsertLotQty(move.catalogItemId, move.destinationLocationId ?? null, lotCode, null, doneNow)
+          allocs.push({ lotId: lot.id, lotCode, quantity: doneNow })
+        }
+        return allocs
+      }
+      const consumeLots = async (move: (typeof locked.moves)[number], doneNow: number): Promise<LotAlloc[]> => {
+        const allocs: LotAlloc[] = [...((move.lotAllocations as LotAlloc[] | null) ?? [])]
+        const item = itemFlags.get(move.catalogItemId)
+        const conds = [eq(stockLots.tenantId, tenant.tenantId), eq(stockLots.itemId, move.catalogItemId)]
+        if (move.sourceLocationId) {
+          conds.push(or(eq(stockLots.locationId, move.sourceLocationId), isNull(stockLots.locationId))!)
+        }
+        const rows = await tx.select().from(stockLots).where(and(...conds))
+          .orderBy(sql`${stockLots.expiryDate} asc nulls last`, asc(stockLots.createdAt))
+        if (rows.length === 0) return allocs // stok lama tanpa lot: kompatibilitas mundur
+        if (item?.trackSerial) {
+          const needed = ((move.serialNumbers as string[] | null) ?? []).slice(allocs.length, allocs.length + doneNow)
+          if (needed.length < doneNow) throw new PickingError(400, 'Nomor seri belum lengkap untuk validasi ini')
+          for (const sn of needed) {
+            const lot = rows.find((r) => r.serialNumber === sn && r.quantity > 0)
+            if (!lot) throw new PickingError(400, `Nomor seri ${sn} tidak ditemukan di stok`)
+            await tx.update(stockLots).set({ quantity: 0, updatedAt: new Date() }).where(eq(stockLots.id, lot.id))
+            allocs.push({ lotId: lot.id, lotCode: sn, quantity: 1 })
+          }
+          return allocs
+        }
+        const total = rows.reduce((acc, r) => acc + r.quantity, 0)
+        if (total < doneNow) throw new PickingError(400, 'Stok lot tidak mencukupi untuk validasi picking ini')
+        let remain = doneNow
+        for (const lot of rows) {
+          if (remain <= 0) break
+          if (lot.quantity <= 0) continue
+          const take = Math.min(lot.quantity, remain)
+          await tx.update(stockLots).set({ quantity: lot.quantity - take, updatedAt: new Date() }).where(eq(stockLots.id, lot.id))
+          allocs.push({ lotId: lot.id, lotCode: lot.lotCode, quantity: take })
+          remain -= take
+        }
+        return allocs
+      }
+
       const moveById = new Map(locked.moves.map((m) => [m.id, m]))
       const doneByMove = new Map<string, number>()
       for (const line of body.lines) {
@@ -319,6 +417,7 @@ pickingsRouter.post('/:id/validate', validate(validatePickingSchema, 'json'), as
         if (doneNow === 0) continue
 
         if (type === 'receipt') {
+          move.lotAllocations = await receiveLots(move, doneNow)
           await applyStockMovement(tx, tenant.tenantId, {
             itemId: move.catalogItemId,
             delta: doneNow,
@@ -328,6 +427,22 @@ pickingsRouter.post('/:id/validate', validate(validatePickingSchema, 'json'), as
             notes: `Picking ${locked.picking.pickingNumber} validate`,
           })
         } else {
+          const allocsBefore = ((move.lotAllocations as LotAlloc[] | null) ?? []).length
+          move.lotAllocations = await consumeLots(move, doneNow)
+          if (type === 'internal') {
+            const flag = itemFlags.get(move.catalogItemId)
+            if (flag?.trackSerial) {
+              const newAllocs = (move.lotAllocations as LotAlloc[]).slice(allocsBefore)
+              for (const al of newAllocs) {
+                await tx.update(stockLots).set({ locationId: move.destinationLocationId, quantity: 1, updatedAt: new Date() }).where(eq(stockLots.id, al.lotId))
+              }
+            } else {
+              const newAllocs = (move.lotAllocations as LotAlloc[]).slice(allocsBefore)
+              for (const al of newAllocs) {
+                await upsertLotQty(move.catalogItemId, move.destinationLocationId ?? null, al.lotCode, null, al.quantity)
+              }
+            }
+          }
           if (move.reservationId && doneNow === move.quantityReserved) {
             await consumeReservation(tx, tenant.tenantId, authUser.id, move.reservationId, {
               locationId: move.sourceLocationId ?? undefined,
@@ -365,7 +480,7 @@ pickingsRouter.post('/:id/validate', validate(validatePickingSchema, 'json'), as
         move.quantityReserved = 0
         move.reservationId = null
         await tx.update(stockPickingMoves)
-          .set({ quantityDone: move.quantityDone, quantityReserved: 0, reservationId: null, updatedAt: new Date() })
+          .set({ quantityDone: move.quantityDone, quantityReserved: 0, reservationId: null, lotAllocations: move.lotAllocations, updatedAt: new Date() })
           .where(eq(stockPickingMoves.id, move.id))
       }
 

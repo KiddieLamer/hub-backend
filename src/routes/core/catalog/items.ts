@@ -5,7 +5,7 @@ import { db } from '../../../db'
 import {
   catalogItems, catalogCategories, catalogLocations, catalogItemLocations,
   catalogAmenityGroups, catalogAmenityGroupItems, catalogItemAmenityGroups, catalogAmenities,
-  stockMovements, itemLocationBalances, stockReservations,
+  stockMovements, itemLocationBalances, stockReservations, stockLots,
 } from '../../../db/schema'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
@@ -35,6 +35,7 @@ const createItemSchema = z.object({
   costPrice: z.number().min(0).default(0),
   unit: z.string().max(50).default('pcs'),
   isTrackInventory: z.boolean().default(false),
+  trackSerial: z.boolean().default(false),
   stockQuantity: z.number().min(0).default(0),
   minQty: z.number().int().min(0).nullable().optional(),
   maxQty: z.number().int().min(0).nullable().optional(),
@@ -238,6 +239,20 @@ catalogItemsRouter.get('/reorder-suggestions', async (c) => {
     }]
   })
   return c.json({ suggestions })
+})
+
+catalogItemsRouter.get('/:id/lots', async (c) => {
+  const tenant = c.get('tenant')
+  const { id } = c.req.param()
+  const item = await db.query.catalogItems.findFirst({
+    where: and(eq(catalogItems.id, id), eq(catalogItems.tenantId, tenant.tenantId)),
+    columns: { id: true },
+  })
+  if (!item) return c.json({ error: 'Item not found' }, 404)
+  const lots = await db.select().from(stockLots)
+    .where(and(eq(stockLots.tenantId, tenant.tenantId), eq(stockLots.itemId, id)))
+    .orderBy(sql`${stockLots.expiryDate} asc nulls last`, stockLots.createdAt)
+  return c.json({ lots, totalQuantity: lots.reduce((acc, l) => acc + l.quantity, 0) })
 })
 
 catalogItemsRouter.get('/:id', async (c) => {
