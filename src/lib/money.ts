@@ -14,7 +14,7 @@ export function isScale2Money(value: string): boolean {
 }
 
 /** Parse string desimal ke bilangan bulat berskala `scale` (pembulatan half-up). */
-function parseScaled(value: string, scale: number): bigint {
+export function parseScaled(value: string, scale: number): bigint {
   const trimmed = String(value).trim()
   const match = /^(-?)(\d+)(?:\.(\d+))?$/.exec(trimmed)
   if (!match) throw new Error(`Invalid decimal value: ${value}`)

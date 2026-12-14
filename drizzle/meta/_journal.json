@@ -526,6 +526,13 @@
       "when": 1797277633423,
       "tag": "0074_v1_finance_advanced_tables",
       "breakpoints": true
+    },
+    {
+      "idx": 75,
+      "version": "7",
+      "when": 1797292800000,
+      "tag": "0075_fx_payments",
+      "breakpoints": true
     }
   ]
 }

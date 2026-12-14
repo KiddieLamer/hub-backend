@@ -4,7 +4,8 @@ import { eq, and, SQL, ilike, count, isNull, desc, sql, inArray } from 'drizzle-
 import { parsePagination, paginated } from '../../../lib/pagination'
 import { db } from '../../../db'
 import { invoices, invoiceItems, paymentsReceived, clients, catalogItems, financeTaxCodes, paymentTerms, invoiceInstallments, fiscalPositionTaxMappings } from '../../../db/schema'
-import { toCents, fromCents, lineAmountCents, taxCents, quantizeMoney, isScale2Money, sumCents, derivedRatePercent, divRoundHalfUp } from '../../../lib/money'
+import { toCents, fromCents, lineAmountCents, taxCents, quantizeMoney, isScale2Money, sumCents, derivedRatePercent, divRoundHalfUp, parseScaled } from '../../../lib/money'
+import { tenants as tenantsTable } from '../../../db/schema'
 import { applyStockMovement } from '../../../lib/stock'
 import { ensureDefaultAccounts } from '../../../lib/journal'
 import { nextDocumentNumber } from '../../../lib/document-sequences'
@@ -39,7 +40,7 @@ function isUniqueViolation(err: unknown): boolean {
  */
 async function lockInvoice(tx: Tx, tenantId: string, invoiceId: string) {
   const rows = await tx.execute(sql`
-    select id, grand_total, amount_paid, status, subtotal, discount_amount, tax_amount, issue_date, client_id, invoice_number, credited_amount, cash_discount_pct, cash_discount_days, currency, invoice_type, due_date
+    select id, grand_total, amount_paid, status, subtotal, discount_amount, tax_amount, issue_date, client_id, invoice_number, credited_amount, cash_discount_pct, cash_discount_days, currency, invoice_type, due_date, exchange_rate
     from invoices
     where id = ${invoiceId} and tenant_id = ${tenantId} and deleted_at is null
     for update
@@ -50,7 +51,7 @@ async function lockInvoice(tx: Tx, tenantId: string, invoiceId: string) {
     id: string; grand_total: string; amount_paid: string; status: string;
     subtotal: string; discount_amount: string; tax_amount: string;
     issue_date: string; client_id: string; invoice_number: string;
-    credited_amount: string; cash_discount_pct: string | null; cash_discount_days: number | null; currency: string; invoice_type: string; due_date: string
+    credited_amount: string; cash_discount_pct: string | null; cash_discount_days: number | null; currency: string; invoice_type: string; due_date: string; exchange_rate: string
   }
 }
 
@@ -216,6 +217,7 @@ const recordPaymentSchema = z.object({
   paymentMethod: z.enum(['bank_transfer', 'payment_gateway', 'cheque', 'cash']).default('bank_transfer'),
   referenceNumber: z.string().max(100).optional(),
   proofUrl: z.string().url().optional(),
+  exchangeRate: z.number().positive().optional(),
 })
 
 type TaxCodeRow = { id: string; code: string; name: string; type: string; rate: string; cashBasis?: boolean }
@@ -1098,6 +1100,38 @@ invoicesRouter.post('/:id/payments', validate(recordPaymentSchema, 'json'), asyn
         ? String(body.paymentDate).slice(0, 10)
         : todayYmd(body.paymentDate ? new Date(body.paymentDate) : new Date())
       const discountCents = computeCashDiscountCents(invoice, paidEffBefore, amountCentsPre, payYmdPre)
+      void discountCents
+
+      // FX: pembayaran dalam valuta invoice kecuali pembayaran dicatat
+      // dalam mata uang tenant. amount = relief piutang (basis), kas yang
+      // diterima sesungguhnya = amount valuta x kurs transaksi.
+      const [tenantRow] = await tx.select({ currency: tenantsTable.currency }).from(tenantsTable)
+        .where(eq(tenantsTable.id, tenant.tenantId)).limit(1)
+      const tenantCurrency = tenantRow?.currency ?? 'IDR'
+      const invoiceCurrency = (invoice as any).currency ?? 'IDR'
+      const isFx = invoiceCurrency !== tenantCurrency
+      let reliefCents = amountCentsPre
+      let receivedBaseCents = amountCentsPre
+      let fxDiffCents = 0n
+      let fxRateUsed: string | null = null
+      if (isFx) {
+        const rateStr = body.exchangeRate != null ? String(body.exchangeRate) : String((invoice as any).exchange_rate ?? '1')
+        const payRateMicro = parseScaled(rateStr, 6)
+        const invRateMicro = parseScaled(String((invoice as any).exchange_rate ?? '1'), 6)
+        if (payRateMicro <= 0n || invRateMicro <= 0n) throw new HttpError(400, 'Kurs tidak valid')
+        receivedBaseCents = divRoundHalfUp(amountCentsPre * payRateMicro, 1000000n)
+        const grandTargetCents = toCents(invoice.grand_total) - toCents(invoice.credited_amount ?? '0.00')
+        const foreignTotalCents = divRoundHalfUp(grandTargetCents * 1000000n, invRateMicro)
+        const foreignAlreadyCents = divRoundHalfUp(paidEffBefore * 1000000n, invRateMicro)
+        const foreignRemainingCents = foreignTotalCents - foreignAlreadyCents
+        if (amountCentsPre > foreignRemainingCents) {
+          throw new HttpError(400, `Payment exceeds remaining balance (${fromCents(foreignRemainingCents)} ${invoiceCurrency})`)
+        }
+        reliefCents = foreignRemainingCents > 0n ? divRoundHalfUp(remainingCents * amountCentsPre, foreignRemainingCents) : 0n
+        if (reliefCents > remainingCents) reliefCents = remainingCents
+        fxDiffCents = receivedBaseCents - reliefCents
+        fxRateUsed = quantizeMoney(rateStr)
+      }
 
       const paymentNumber = await nextDocumentNumber(tx, tenant.tenantId, 'payment')
       const [created] = await tx.insert(paymentsReceived).values({
@@ -1105,15 +1139,18 @@ invoicesRouter.post('/:id/payments', validate(recordPaymentSchema, 'json'), asyn
         paymentNumber,
         invoiceId: id,
         receivedBy: authUser.id,
-        amount: amountStr,
+        amount: fromCents(reliefCents),
+        cashReceivedAmount: fromCents(receivedBaseCents),
+        exchangeRate: fxRateUsed,
+        fxDiffAmount: fromCents(fxDiffCents),
         paymentDate: body.paymentDate ? new Date(body.paymentDate) : new Date(),
         paymentMethod: body.paymentMethod,
         referenceNumber: body.referenceNumber ?? null,
         proofUrl: body.proofUrl ?? null,
-        discountAmount: fromCents(discountCents),
+        discountAmount: fromCents(isFx ? 0n : discountCents),
       }).returning()
 
-      await allocateInstallments(tx, tenant.tenantId, id, amountCentsPre + discountCents)
+      await allocateInstallments(tx, tenant.tenantId, id, reliefCents + (isFx ? 0n : discountCents))
 
       await recomputeInvoiceBalance(tx, tenant.tenantId, id)
 
@@ -1135,7 +1172,30 @@ invoicesRouter.post('/:id/payments', validate(recordPaymentSchema, 'json'), asyn
         if (!discAccountId) throw new JournalPostingError(400, 'Akun Diskon Penjualan (6105) tidak ditemukan/aktif')
         journalLines.push({ accountId: discAccountId, debitCents: discountCents, description: `Diskon tunai ${created.paymentNumber}` })
       }
-      journalLines.push({ accountType: 'receivable', creditCents: amountCents + discountCents, clientId: invoice.client_id, description: `Pembayaran ${created.paymentNumber}` })
+      if (isFx) {
+        journalLines.length = 0
+        journalLines.push({ accountType: 'cash', debitCents: receivedBaseCents, description: `Pembayaran ${created.paymentNumber} (${invoiceCurrency})` })
+        if (fxDiffCents > 0n) {
+          await ensureDefaultAccounts(tx, tenant.tenantId)
+          const gainRows = await tx.execute(sql`
+            select id from accounts where tenant_id = ${tenant.tenantId} and code = '4102' and is_active = true limit 1
+          `)
+          const gainAccountId = (gainRows as unknown as Array<Record<string, unknown>>)[0]?.id as string | undefined
+          if (!gainAccountId) throw new JournalPostingError(400, 'Akun Pendapatan Selisih Kurs (4102) tidak ditemukan/aktif')
+          journalLines.push({ accountId: gainAccountId, creditCents: fxDiffCents, description: `Keuntungan selisih kurs ${created.paymentNumber}` })
+        } else if (fxDiffCents < 0n) {
+          await ensureDefaultAccounts(tx, tenant.tenantId)
+          const fxRows = await tx.execute(sql`
+            select id from accounts where tenant_id = ${tenant.tenantId} and code = '6107' and is_active = true limit 1
+          `)
+          const fxAccountId = (fxRows as unknown as Array<Record<string, unknown>>)[0]?.id as string | undefined
+          if (!fxAccountId) throw new JournalPostingError(400, 'Akun Beban Selisih Kurs (6107) tidak ditemukan/aktif')
+          journalLines.push({ accountId: fxAccountId, debitCents: -fxDiffCents, description: `Kerugian selisih kurs ${created.paymentNumber}` })
+        }
+        journalLines.push({ accountType: 'receivable', creditCents: reliefCents, clientId: invoice.client_id, description: `Pembayaran ${created.paymentNumber}` })
+      } else {
+        journalLines.push({ accountType: 'receivable', creditCents: amountCents + discountCents, clientId: invoice.client_id, description: `Pembayaran ${created.paymentNumber}` })
+      }
       await postJournalEntry(tx, tenant.tenantId, authUser.id, {
         entryDate: payYmd,
         sourceType: 'invoice_payment',

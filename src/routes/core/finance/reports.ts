@@ -1,15 +1,15 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { and, asc, eq, isNull, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, isNull, sql } from 'drizzle-orm'
 import { db } from '../../../db'
-import { accounts, analyticAccounts, clients, tenants, vendors, taxPayments, vendorBills, journalEntries, journalLines, users } from '../../../db/schema'
+import { accounts, analyticAccounts, clients, tenants, vendors, taxPayments, vendorBills, journalEntries, journalLines, users, deferrals, departmentBudgets } from '../../../db/schema'
 import { postJournalEntry, ensureDefaultAccounts, JournalPostingError } from '../../../lib/journal'
 import { recordAudit } from '../../../lib/audit'
 import { authMiddleware, type Variables as AuthVariables } from '../../../middleware/auth'
 import { requireModuleAccess } from '../../../middleware/rbac'
 import { validate, getValidated } from '../../../middleware/validate'
 import { tenantMiddleware, type TenantVariables } from '../../../middleware/tenant'
-import { toCents, fromCents, sumCents } from '../../../lib/money'
+import { toCents, fromCents, sumCents, divRoundHalfUp } from '../../../lib/money'
 
 type Variables = AuthVariables & TenantVariables
 
@@ -1219,4 +1219,319 @@ reportsRouter.get('/hash-chain/verify', async (c) => {
     checked++
   }
   return c.json({ ok: true, checked })
+})
+
+// ── Laporan manajemen ──
+reportsRouter.get('/executive-summary', async (c) => {
+  const tenant = c.get('tenant')
+  const asOf = c.req.query('asOf') ?? new Date().toISOString().slice(0, 10)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(asOf)) return c.json({ error: 'Parameter asOf harus YYYY-MM-DD' }, 400)
+  const monthStart = `${asOf.slice(0, 7)}-01`
+  const cashRows = await db.execute(sql`
+    select coalesce(sum(jl.debit - jl.credit), 0) as balance
+    from journal_lines jl
+    join journal_entries je on je.id = jl.journal_entry_id
+    join accounts a on a.id = jl.account_id
+    where je.tenant_id = ${tenant.tenantId} and a.type = 'cash' and je.entry_date <= ${asOf}
+  `)
+  const arRows = await db.execute(sql`
+    select
+      coalesce(sum(i.grand_total - i.credited_amount - coalesce((select sum(amount + discount_amount) from payments_received p where p.invoice_id = i.id and p.voided_at is null), 0)) filter (where i.status in ('sent','partially_paid','overdue')), 0) as open_amount,
+      coalesce(sum(i.grand_total - i.credited_amount - coalesce((select sum(amount + discount_amount) from payments_received p where p.invoice_id = i.id and p.voided_at is null), 0)) filter (where i.status in ('sent','partially_paid','overdue') and i.due_date < ${asOf}), 0) as overdue_amount
+    from invoices i
+    where i.tenant_id = ${tenant.tenantId} and i.invoice_type = 'invoice' and i.deleted_at is null
+  `)
+  const apRows = await db.execute(sql`
+    select
+      coalesce(sum(b.grand_total - b.withholding_amount - b.amount_paid) filter (where b.status in ('posted','partially_paid')), 0) as open_amount,
+      coalesce(sum(b.grand_total - b.withholding_amount - b.amount_paid) filter (where b.status in ('posted','partially_paid') and b.due_date < ${asOf}), 0) as overdue_amount
+    from vendor_bills b
+    where b.tenant_id = ${tenant.tenantId} and b.deleted_at is null
+  `)
+  const mtdRows = await db.execute(sql`
+    select a.type,
+           coalesce(sum(jl.credit - jl.debit), 0) as net_credit
+    from journal_lines jl
+    join journal_entries je on je.id = jl.journal_entry_id
+    join accounts a on a.id = jl.account_id
+    where je.tenant_id = ${tenant.tenantId}
+      and je.entry_date >= ${monthStart} and je.entry_date <= ${asOf}
+      and a.type in ('revenue', 'expense')
+    group by a.type
+  `)
+  const cash = String((cashRows as unknown as Array<Record<string, unknown>>)[0]?.balance ?? '0.00')
+  const ar = (arRows as unknown as Array<Record<string, unknown>>)[0] ?? {}
+  const ap = (apRows as unknown as Array<Record<string, unknown>>)[0] ?? {}
+  let revenueMtd = 0n
+  let expenseMtd = 0n
+  for (const r of mtdRows as unknown as Array<Record<string, unknown>>) {
+    if (r.type === 'revenue') revenueMtd = toCents(String(r.net_credit))
+    if (r.type === 'expense') expenseMtd = -toCents(String(r.net_credit))
+  }
+  return c.json({
+    asOf,
+    cashBalance: cash,
+    receivablesOpen: String(ar.open_amount ?? '0.00'),
+    receivablesOverdue: String(ar.overdue_amount ?? '0.00'),
+    payablesOpen: String(ap.open_amount ?? '0.00'),
+    payablesOverdue: String(ap.overdue_amount ?? '0.00'),
+    revenueMtd: fromCents(revenueMtd),
+    expenseMtd: fromCents(expenseMtd),
+    netMtd: fromCents(revenueMtd - expenseMtd),
+  })
+})
+
+reportsRouter.get('/invoice-analysis', async (c) => {
+  const tenant = c.get('tenant')
+  const from = c.req.query('from') ?? null
+  const to = c.req.query('to') ?? null
+  const groupBy = c.req.query('groupBy') ?? 'client'
+  if (!['client', 'month', 'status'].includes(groupBy)) return c.json({ error: 'groupBy harus client|month|status' }, 400)
+  const groupExpr = groupBy === 'client' ? sql`i.client_id` : groupBy === 'month' ? sql`to_char(i.issue_date, 'YYYY-MM')` : sql`i.status`
+  const rows = await db.execute(sql`
+    select ${groupExpr} as grp,
+           count(*)::int as invoice_count,
+           coalesce(sum(i.grand_total), 0) as grand_total,
+           coalesce(sum(i.amount_paid), 0) as amount_paid
+    from invoices i
+    where i.tenant_id = ${tenant.tenantId} and i.invoice_type = 'invoice' and i.deleted_at is null
+      ${from ? sql`and i.issue_date >= ${from}` : sql``}
+      ${to ? sql`and i.issue_date <= ${to}` : sql``}
+    group by grp
+    order by grand_total desc
+  `)
+  const clientNames = new Map<string, string>()
+  if (groupBy === 'client') {
+    const clientRows = await db.execute(sql`select id, name from clients where tenant_id = ${tenant.tenantId}`)
+    for (const r of clientRows as unknown as Array<Record<string, unknown>>) clientNames.set(String(r.id), String(r.name))
+  }
+  return c.json({
+    groupBy,
+    rows: (rows as unknown as Array<Record<string, unknown>>).map((r) => ({
+      key: r.grp != null ? String(r.grp) : null,
+      label: groupBy === 'client' ? (clientNames.get(String(r.grp)) ?? '—') : (r.grp != null ? String(r.grp) : '—'),
+      invoiceCount: Number(r.invoice_count ?? 0),
+      grandTotal: String(r.grand_total),
+      amountPaid: String(r.amount_paid),
+    })),
+  })
+})
+
+reportsRouter.get('/product-margins', async (c) => {
+  const tenant = c.get('tenant')
+  const from = c.req.query('from') ?? null
+  const to = c.req.query('to') ?? null
+  const rows = await db.execute(sql`
+    with rev as (
+      select coalesce(it.catalog_item_id, '00000000-0000-0000-0000-000000000000'::uuid) as item_id, it.item_name,
+             sum(it.amount) as revenue, 0 as cost
+      from invoice_items it
+      join invoices i on i.id = it.invoice_id
+      where i.tenant_id = ${tenant.tenantId} and i.invoice_type = 'invoice' and i.status not in ('draft', 'cancelled')
+        ${from ? sql`and i.issue_date >= ${from}` : sql``}
+        ${to ? sql`and i.issue_date <= ${to}` : sql``}
+      group by coalesce(it.catalog_item_id, '00000000-0000-0000-0000-000000000000'::uuid), it.item_name
+    ),
+    posrev as (
+      select coalesce(psl.catalog_item_id, '00000000-0000-0000-0000-000000000000'::uuid) as item_id, ci.name as item_name,
+             sum(psl.unit_price * psl.quantity - psl.discount_amount) as revenue,
+             sum(psl.unit_cost * psl.quantity) as cost
+      from pos_sale_lines psl
+      join pos_sales ps on ps.id = psl.pos_sale_id
+      left join catalog_items ci on ci.id = psl.catalog_item_id
+      where ps.tenant_id = ${tenant.tenantId} and ps.status in ('posted', 'partially_refunded')
+        ${from ? sql`and ps.sold_at >= ${from}::timestamp` : sql``}
+        ${to ? sql`and ps.sold_at < (${to}::date + 1)` : sql``}
+      group by coalesce(psl.catalog_item_id, '00000000-0000-0000-0000-000000000000'::uuid), ci.name
+    )
+    select coalesce(r.item_id, p.item_id) as item_id,
+           coalesce(r.item_name, p.item_name, 'Item') as item_name,
+           coalesce(r.revenue, 0) + coalesce(p.revenue, 0) as revenue,
+           coalesce(r.cost, 0) + coalesce(p.cost, 0) as cost
+    from rev r
+    full outer join posrev p on p.item_id = r.item_id
+    order by revenue desc
+    limit 200
+  `)
+  return c.json({
+    rows: (rows as unknown as Array<Record<string, unknown>>).map((r) => {
+      const revenue = toCents(String(r.revenue))
+      const cost = toCents(String(r.cost))
+      const margin = revenue - cost
+      return {
+        itemId: String(r.item_id),
+        itemName: String(r.item_name),
+        revenue: fromCents(revenue),
+        cost: fromCents(cost),
+        margin: fromCents(margin),
+        marginPct: revenue > 0n ? String(Number((margin * 10000n) / revenue) / 100) : '0',
+      }
+    }),
+  })
+})
+
+reportsRouter.get('/budget-vs-actual', async (c) => {
+  const tenant = c.get('tenant')
+  const year = Number(c.req.query('year') ?? new Date().getFullYear())
+  const month = Number(c.req.query('month') ?? (new Date().getMonth() + 1))
+  if (!Number.isInteger(year) || month < 1 || month > 12) return c.json({ error: 'Parameter year/month tidak valid' }, 400)
+  const start = `${year}-${String(month).padStart(2, '0')}-01`
+  const endExclusive = month === 12 ? `${year + 1}-01-01` : `${year}-${String(month + 1).padStart(2, '0')}-01`
+  const budgets = await db.select().from(departmentBudgets)
+    .where(and(eq(departmentBudgets.tenantId, tenant.tenantId), eq(departmentBudgets.periodYear, year), eq(departmentBudgets.periodMonth, month)))
+  const actualRows = await db.execute(sql`
+    select aa.name as department, coalesce(sum(jl.debit - jl.credit), 0) as actual
+    from journal_lines jl
+    join journal_entries je on je.id = jl.journal_entry_id
+    join accounts a on a.id = jl.account_id
+    join analytic_accounts aa on aa.id = jl.analytic_account_id
+    where je.tenant_id = ${tenant.tenantId} and a.type = 'expense'
+      and je.entry_date >= ${start} and je.entry_date < ${endExclusive}
+    group by aa.name
+  `)
+  const actualByDept = new Map<string, bigint>()
+  for (const r of actualRows as unknown as Array<Record<string, unknown>>) {
+    actualByDept.set(String(r.department), toCents(String(r.actual)))
+  }
+  const rows = budgets.map((b) => {
+    const allocated = toCents(b.allocatedBudget)
+    const actual = actualByDept.get(b.department) ?? 0n
+    return {
+      id: b.id, department: b.department,
+      allocatedBudget: fromCents(allocated),
+      actual: fromCents(actual),
+      remaining: fromCents(allocated - actual),
+      pctUsed: allocated > 0n ? String(Number((actual * 10000n) / allocated) / 100) : '0',
+    }
+  })
+  const totals = rows.reduce((a, r) => ({
+    allocated: a.allocated + toCents(r.allocatedBudget),
+    actual: a.actual + toCents(r.actual),
+  }), { allocated: 0n, actual: 0n })
+  return c.json({
+    year, month, rows,
+    totals: { allocatedBudget: fromCents(totals.allocated), actual: fromCents(totals.actual) },
+  })
+})
+
+// ── Deferrals (pendapatan/beban ditangguhkan) ──
+const deferralSchema = z.object({
+  kind: z.enum(['revenue', 'expense']),
+  name: z.string().min(1).max(255),
+  accountCode: z.string().min(1).max(20),
+  totalAmount: z.string().regex(/^\d+(\.\d{1,2})?$/),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  months: z.number().int().min(1).max(600),
+  clientId: z.string().uuid().nullable().optional(),
+})
+
+async function resolveAccountByCodeForReport(tx: any, tenantId: string, code: string): Promise<string> {
+  const { ensureDefaultAccounts } = await import('../../../lib/journal')
+  await ensureDefaultAccounts(tx, tenantId)
+  const rows = await tx.execute(sql`
+    select id from accounts where tenant_id = ${tenantId} and code = ${code} and is_active = true limit 1
+  `)
+  const id = (rows as unknown as Array<Record<string, unknown>>)[0]?.id as string | undefined
+  if (!id) throw new JournalPostingError(400, `Akun ${code} tidak ditemukan/aktif`)
+  return id
+}
+
+reportsRouter.get('/deferrals', async (c) => {
+  const tenant = c.get('tenant')
+  const rows = await db.select().from(deferrals)
+    .where(and(eq(deferrals.tenantId, tenant.tenantId), eq(deferrals.isActive, true)))
+    .orderBy(desc(deferrals.createdAt))
+  return c.json({ deferrals: rows, total: rows.length })
+})
+
+reportsRouter.post('/deferrals', validate(deferralSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof deferralSchema>(c, 'json')!
+  try {
+    const saved = await db.transaction(async (tx) => {
+      const accountId = await resolveAccountByCodeForReport(tx, tenant.tenantId, body.accountCode)
+      const totalCents = toCents(body.totalAmount)
+      if (totalCents <= 0n) throw new JournalPostingError(400, 'Nominal deferral harus lebih besar dari 0')
+      const [row] = await tx.insert(deferrals).values({
+        tenantId: tenant.tenantId, kind: body.kind, name: body.name.trim(),
+        accountCode: body.accountCode, totalAmount: fromCents(totalCents),
+        recognizedAmount: '0.00', startDate: body.startDate, months: body.months,
+        clientId: body.clientId ?? null, createdBy: authUser.id,
+      }).returning()
+      const deferredAccountId = await resolveAccountByCodeForReport(tx, tenant.tenantId, body.kind === 'revenue' ? '2106' : '1105')
+      await postJournalEntry(tx, tenant.tenantId, authUser.id, {
+        entryDate: body.startDate,
+        sourceType: 'deferral_initial',
+        sourceId: row.id,
+        memo: `Deferral ${body.name} (${body.kind})`,
+        lines: body.kind === 'revenue'
+          ? [
+              { accountType: 'receivable' as const, debitCents: totalCents, clientId: body.clientId ?? undefined, description: `Deferral ${body.name}` },
+              { accountId: deferredAccountId, creditCents: totalCents, description: `Pendapatan ditangguhkan ${body.name}` },
+            ]
+          : [
+              { accountId: deferredAccountId, debitCents: totalCents, description: `Beban ditangguhkan ${body.name}` },
+              { accountType: 'payable' as const, creditCents: totalCents, description: `Deferral ${body.name}` },
+            ],
+      })
+      void accountId
+      return row
+    })
+    return c.json({ deferral: saved }, 201)
+  } catch (err) {
+    if (err instanceof JournalPostingError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
+})
+
+const deferralRunSchema = z.object({ throughDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) })
+reportsRouter.post('/deferrals/run', validate(deferralRunSchema, 'json'), async (c) => {
+  const tenant = c.get('tenant')
+  const authUser = c.get('user')
+  const body = getValidated<typeof deferralRunSchema>(c, 'json')!
+  try {
+    const results = await db.transaction(async (tx) => {
+      const rows = await tx.select().from(deferrals)
+        .where(and(eq(deferrals.tenantId, tenant.tenantId), eq(deferrals.isActive, true)))
+      const out: Array<{ id: string; name: string; recognizedNow: string }> = []
+      for (const d of rows) {
+        const start = new Date(`${String(d.startDate).slice(0, 10)}T00:00:00Z`)
+        const through = new Date(`${body.throughDate}T00:00:00Z`)
+        let elapsed = (through.getUTCFullYear() - start.getUTCFullYear()) * 12 + (through.getUTCMonth() - start.getUTCMonth()) + 1
+        if (through.getTime() < start.getTime()) elapsed = 0
+        if (elapsed > d.months) elapsed = d.months
+        if (elapsed < 0) elapsed = 0
+        const totalCents = toCents(d.totalAmount)
+        const target = elapsed >= d.months ? totalCents : divRoundHalfUp(totalCents * BigInt(elapsed), BigInt(d.months))
+        const already = toCents(d.recognizedAmount)
+        const delta = target - already
+        if (delta <= 0n) continue
+        const targetAccountId = await resolveAccountByCodeForReport(tx, tenant.tenantId, d.accountCode)
+        const deferredAccountId = await resolveAccountByCodeForReport(tx, tenant.tenantId, d.kind === 'revenue' ? '2106' : '1105')
+        await postJournalEntry(tx, tenant.tenantId, authUser.id, {
+          entryDate: body.throughDate,
+          sourceType: 'deferral_recognition',
+          sourceId: d.id,
+          memo: `Pengakuan deferral ${d.name}`,
+          lines: d.kind === 'revenue'
+            ? [
+                { accountId: deferredAccountId, debitCents: delta, description: `Pengakuan pendapatan ditangguhkan ${d.name}` },
+                { accountId: targetAccountId, creditCents: delta, description: `Pendapatan ${d.name}` },
+              ]
+            : [
+                { accountId: targetAccountId, debitCents: delta, description: `Beban ${d.name}` },
+                { accountId: deferredAccountId, creditCents: delta, description: `Pengakuan beban ditangguhkan ${d.name}` },
+              ],
+        })
+        await tx.update(deferrals).set({ recognizedAmount: fromCents(target), updatedAt: new Date() }).where(eq(deferrals.id, d.id))
+        out.push({ id: d.id, name: d.name, recognizedNow: fromCents(delta) })
+      }
+      return out
+    })
+    return c.json({ posted: results, count: results.length })
+  } catch (err) {
+    if (err instanceof JournalPostingError) return c.json({ error: err.message }, err.status)
+    throw err
+  }
 })

@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { eq, and, desc, sql, isNull } from 'drizzle-orm'
 import { db } from '../../../db'
 import { vendorBills, vendorBillLines, vendorBillPayments, vendors, purchaseOrders, poLines, catalogItems, financeTaxCodes, tenants, paymentTerms } from '../../../db/schema'
-import { toCents, fromCents, lineAmountCents, taxCents, quantizeMoney } from '../../../lib/money'
+import { toCents, fromCents, lineAmountCents, taxCents, quantizeMoney, divRoundHalfUp, parseScaled } from '../../../lib/money'
 import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { recordAudit } from '../../../lib/audit'
 import { postJournalEntry, reverseJournalEntry, findEntryBySource, ensureDefaultAccounts, JournalPostingError } from '../../../lib/journal'
@@ -56,6 +56,8 @@ const createBillSchema = z.object({
   dueDate: z.string().optional(),
   reference: z.string().max(100).optional(),
   withholdingRate: z.number().min(0).max(100).optional(),
+  currency: z.string().max(10).optional(),
+  exchangeRate: z.number().positive().optional(),
   notes: z.string().optional(),
   items: z.array(billLineSchema).min(1),
 })
@@ -120,7 +122,7 @@ async function validateThreeWayMatch(
 
 async function lockBill(tx: Tx, tenantId: string, billId: string) {
   const rows = await tx.execute(sql`
-    select id, status, grand_total, amount_paid, subtotal, tax_amount, withholding_amount, vendor_id, po_id, bill_number
+    select id, status, grand_total, amount_paid, subtotal, tax_amount, withholding_amount, vendor_id, po_id, bill_number, currency, exchange_rate
     from vendor_bills
     where id = ${billId} and tenant_id = ${tenantId} and deleted_at is null
     for update
@@ -268,6 +270,8 @@ vendorBillsRouter.post('/', validate(createBillSchema, 'json'), async (c) => {
         withholdingAmount: fromCents(withholdingCents),
         grandTotal: fromCents(grand),
         amountPaid: '0.00',
+        currency: body.currency ?? 'IDR',
+        exchangeRate: body.exchangeRate != null ? String(body.exchangeRate) : '1.000000',
         notes: body.notes ?? null,
         createdBy: authUser.id,
       }).returning()
@@ -418,6 +422,7 @@ const recordBillPaymentSchema = z.object({
   paymentMethod: z.enum(['bank_transfer', 'payment_gateway', 'cheque', 'cash']).default('bank_transfer'),
   referenceNumber: z.string().max(100).optional(),
   checkNumber: z.string().max(100).optional(),
+  exchangeRate: z.number().positive().optional(),
   checkDate: z.string().optional(),
   proofUrl: z.string().url().optional(),
 })
@@ -431,17 +436,52 @@ vendorBillsRouter.post('/:id/payments', validate(recordBillPaymentSchema, 'json'
     const payment = await db.transaction(async (tx) => {
       const locked = await lockBill(tx, tenant.tenantId, id)
       if (locked.status === 'draft' || locked.status === 'cancelled') throw new HttpError(409, 'Vendor bill belum diposting')
-      const amountCents = toCents(String(body.amount))
-      if (amountCents <= 0n) throw new HttpError(400, 'Amount must be positive')
-      const remaining = toCents(String(locked.grand_total)) - toCents(String(locked.amount_paid)) - toCents(String(locked.withholding_amount))
-      if (amountCents > remaining) throw new HttpError(400, 'Payment exceeds remaining balance')
+      const amountCentsIn = toCents(String(body.amount))
+      if (amountCentsIn <= 0n) throw new HttpError(400, 'Amount must be positive')
+      const payableTargetCents = toCents(String(locked.grand_total)) - toCents(String(locked.withholding_amount))
+      const paidCents = toCents(String(locked.amount_paid))
+      const remainingCents = payableTargetCents - paidCents
+      if (remainingCents <= 0n) throw new HttpError(400, 'Vendor bill sudah lunas')
+
+      const [tenantRow] = await tx.select({ currency: tenants.currency }).from(tenants)
+        .where(eq(tenants.id, tenant.tenantId)).limit(1)
+      const tenantCurrency = tenantRow?.currency ?? 'IDR'
+      const billCurrency = String((locked as any).currency ?? 'IDR')
+      const isFx = billCurrency !== tenantCurrency
+      let reliefCents = amountCentsIn
+      let receivedBaseCents = amountCentsIn
+      let fxDiffCents = 0n
+      let fxRateUsed: string | null = null
+      if (isFx) {
+        const rateStr = body.exchangeRate != null ? String(body.exchangeRate) : String((locked as any).exchange_rate ?? '1')
+        const payRateMicro = parseScaled(rateStr, 6)
+        const invRateMicro = parseScaled(String((locked as any).exchange_rate ?? '1'), 6)
+        if (payRateMicro <= 0n || invRateMicro <= 0n) throw new HttpError(400, 'Kurs tidak valid')
+        receivedBaseCents = divRoundHalfUp(amountCentsIn * payRateMicro, 1000000n)
+        const foreignTotalCents = divRoundHalfUp(payableTargetCents * 1000000n, invRateMicro)
+        const foreignAlreadyCents = divRoundHalfUp(paidCents * 1000000n, invRateMicro)
+        const foreignRemainingCents = foreignTotalCents - foreignAlreadyCents
+        if (amountCentsIn > foreignRemainingCents) {
+          throw new HttpError(400, `Payment exceeds remaining balance (${fromCents(foreignRemainingCents)} ${billCurrency})`)
+        }
+        reliefCents = foreignRemainingCents > 0n ? divRoundHalfUp(remainingCents * amountCentsIn, foreignRemainingCents) : 0n
+        if (reliefCents > remainingCents) reliefCents = remainingCents
+        fxDiffCents = receivedBaseCents - reliefCents
+        fxRateUsed = quantizeMoney(rateStr)
+      } else if (amountCentsIn > remainingCents) {
+        throw new HttpError(400, 'Payment exceeds remaining balance')
+      }
+
       const paymentNumber = await nextDocumentNumber(tx, tenant.tenantId, 'vendor_bill_payment')
       const [saved] = await tx.insert(vendorBillPayments).values({
         tenantId: tenant.tenantId,
         billId: id,
         paymentNumber,
         paidBy: authUser.id,
-        amount: fromCents(amountCents),
+        amount: fromCents(reliefCents),
+        cashReceivedAmount: fromCents(receivedBaseCents),
+        exchangeRate: fxRateUsed,
+        fxDiffAmount: fromCents(fxDiffCents),
         paymentDate: body.paymentDate ? new Date(body.paymentDate) : new Date(),
         paymentMethod: body.paymentMethod,
         referenceNumber: body.referenceNumber ?? null,
@@ -450,18 +490,25 @@ vendorBillsRouter.post('/:id/payments', validate(recordBillPaymentSchema, 'json'
         proofUrl: body.proofUrl ?? null,
       }).returning()
       const bankAccountId = body.paymentMethod !== 'cash' ? await resolveAccountIdByCode(tx, tenant.tenantId, '1001') : null
+      const journalLines: Parameters<typeof postJournalEntry>[3]['lines'] = [
+        { accountType: 'payable' as const, debitCents: reliefCents, description: `Bayar vendor bill ${String(locked.bill_number)}` },
+      ]
+      if (fxDiffCents > 0n) {
+        const lossAccountId = await resolveAccountIdByCode(tx, tenant.tenantId, '6107')
+        journalLines.push({ accountId: lossAccountId, debitCents: fxDiffCents, description: `Kerugian selisih kurs ${paymentNumber}` })
+      } else if (fxDiffCents < 0n) {
+        journalLines.push({ accountType: 'revenue' as const, creditCents: -fxDiffCents, description: `Keuntungan selisih kurs ${paymentNumber}` })
+      }
+      journalLines.push(body.paymentMethod === 'cash'
+        ? { accountType: 'cash' as const, creditCents: receivedBaseCents, description: `Bayar vendor bill ${String(locked.bill_number)}` }
+        : { accountId: bankAccountId as string, creditCents: receivedBaseCents, description: `Bayar vendor bill ${String(locked.bill_number)}` })
       await postJournalEntry(tx, tenant.tenantId, authUser.id, {
         entryDate: (body.paymentDate ? new Date(body.paymentDate) : new Date()).toISOString().slice(0, 10),
         sourceType: 'vendor_bill_payment',
         sourceId: saved.id,
         sourceNumber: paymentNumber,
         memo: `Pembayaran vendor bill ${String(locked.bill_number)}`,
-        lines: [
-          { accountType: 'payable' as const, debitCents: amountCents, description: `Bayar vendor bill ${String(locked.bill_number)}` },
-          body.paymentMethod === 'cash'
-            ? { accountType: 'cash' as const, creditCents: amountCents, description: `Bayar vendor bill ${String(locked.bill_number)}` }
-            : { accountId: bankAccountId as string, creditCents: amountCents, description: `Bayar vendor bill ${String(locked.bill_number)}` },
-        ],
+        lines: journalLines,
       })
       await recomputeBillBalance(tx, tenant.tenantId, id)
       return saved
