@@ -61,6 +61,7 @@ export { analyticAccounts, type AnalyticAccount, type NewAnalyticAccount } from 
 export {
   financeScenarios,
   financeDeposits,
+  financeDepositAllocations,
   financeTaxCodes,
   financePayrollComponents,
   financeCompensations,

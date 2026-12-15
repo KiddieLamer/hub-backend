@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { eq, and, SQL, ilike, count, isNull, desc, sql, inArray } from 'drizzle-orm'
 import { parsePagination, paginated } from '../../../lib/pagination'
 import { db } from '../../../db'
-import { invoices, invoiceItems, paymentsReceived, clients, catalogItems, financeTaxCodes, paymentTerms, invoiceInstallments, fiscalPositionTaxMappings } from '../../../db/schema'
+import { invoices, invoiceItems, paymentsReceived, clients, catalogItems, financeTaxCodes, paymentTerms, invoiceInstallments, fiscalPositionTaxMappings, financeDepositAllocations, financeDeposits } from '../../../db/schema'
 import { toCents, fromCents, lineAmountCents, taxCents, quantizeMoney, isScale2Money, sumCents, derivedRatePercent, divRoundHalfUp, parseScaled } from '../../../lib/money'
 import { tenants as tenantsTable } from '../../../db/schema'
 import { applyStockMovement } from '../../../lib/stock'
@@ -40,7 +40,7 @@ function isUniqueViolation(err: unknown): boolean {
  */
 async function lockInvoice(tx: Tx, tenantId: string, invoiceId: string) {
   const rows = await tx.execute(sql`
-    select id, grand_total, amount_paid, status, subtotal, discount_amount, tax_amount, issue_date, client_id, invoice_number, credited_amount, cash_discount_pct, cash_discount_days, currency, invoice_type, due_date, exchange_rate
+    select id, grand_total, amount_paid, status, subtotal, discount_amount, tax_amount, issue_date, client_id, invoice_number, credited_amount, cash_discount_pct, cash_discount_days, currency, invoice_type, due_date, exchange_rate, quotation_id
     from invoices
     where id = ${invoiceId} and tenant_id = ${tenantId} and deleted_at is null
     for update
@@ -51,7 +51,7 @@ async function lockInvoice(tx: Tx, tenantId: string, invoiceId: string) {
     id: string; grand_total: string; amount_paid: string; status: string;
     subtotal: string; discount_amount: string; tax_amount: string;
     issue_date: string; client_id: string; invoice_number: string;
-    credited_amount: string; cash_discount_pct: string | null; cash_discount_days: number | null; currency: string; invoice_type: string; due_date: string; exchange_rate: string
+    credited_amount: string; cash_discount_pct: string | null; cash_discount_days: number | null; currency: string; invoice_type: string; due_date: string; exchange_rate: string; quotation_id: string | null
   }
 }
 
@@ -782,6 +782,9 @@ invoicesRouter.post('/:id/credit-note', validate(creditNoteSchema, 'json'), asyn
   try {
     const creditNote = await db.transaction(async (tx) => {
       const locked = await lockInvoice(tx, tenant.tenantId, id)
+      if ((locked as any).invoice_type === 'down_payment') {
+        throw new HttpError(400, 'Invoice down payment tidak dapat dibuat credit note; batalkan DP sebelum terbit bila salah')
+      }
       if ((locked as any).invoice_type && (locked as any).invoice_type !== 'invoice') {
         throw new HttpError(400, 'Credit note hanya dapat dibuat dari invoice pelanggan')
       }
@@ -807,9 +810,10 @@ invoicesRouter.post('/:id/credit-note', validate(creditNoteSchema, 'json'), asyn
       const priorCreditDiscount = priorCNs.reduce((a, x) => a + toCents(String(x.discountAmount).replace('-', '')), 0n)
       const priorCreditSubtotal = [...creditedNetByItem.values()].reduce((a, b) => a + b, 0n)
 
+      const creditableItems = items.filter((it) => it.description !== 'DOWN_PAYMENT_DEDUCTION')
       const requested = body.lines
         ? body.lines.map((l) => ({ itemId: l.itemId, quantityHundredths: toCents(String(l.quantity)) }))
-        : items.map((it) => ({
+        : creditableItems.map((it) => ({
             itemId: it.id,
             quantityHundredths: toCents(String(it.quantity)) - (creditedQtyByItem.get(it.id) ?? 0n),
           })).filter((r) => r.quantityHundredths > 0n)
@@ -822,6 +826,7 @@ invoicesRouter.post('/:id/credit-note', validate(creditNoteSchema, 'json'), asyn
       for (const req of requested) {
         const item = items.find((i) => i.id === req.itemId)
         if (!item) throw new HttpError(404, 'Invoice item not found')
+        if (item.description === 'DOWN_PAYMENT_DEDUCTION') throw new HttpError(400, 'Baris down payment tidak dapat dikredit')
         const origQtyH = toCents(String(item.quantity))
         const alreadyQtyH = creditedQtyByItem.get(item.id) ?? 0n
         if (req.quantityHundredths <= 0n || alreadyQtyH + req.quantityHundredths > origQtyH) {
@@ -1021,7 +1026,7 @@ invoicesRouter.post('/batch-pay', validate(batchPaySchema, 'json'), async (c) =>
         if (row.status === 'draft' || row.status === 'cancelled' || row.status === 'credited') {
           throw new HttpError(400, `Invoice ${row.invoice_number} berstatus ${row.status} tidak dapat dibayar batch`)
         }
-        if ((row as any).invoice_type && (row as any).invoice_type !== 'invoice') {
+        if ((row as any).invoice_type && !['invoice', 'down_payment'].includes((row as any).invoice_type)) {
           throw new HttpError(400, `Dokumen ${row.invoice_number} bukan invoice pelanggan`)
         }
         const paidEff = await paidEffectiveCents(tx, tenant.tenantId, row.id)
@@ -1310,6 +1315,37 @@ invoicesRouter.post('/:id/payments/:paymentId/void', validate(voidPaymentSchema,
           entryDate: todayYmd(),
         })
       }
+      // Pembayaran dari alokasi deposit: kembalikan alokasi + reversal jurnalnya
+      // (titipan kembali ke 2106) dan hitung ulang allocatedAmount deposit.
+      const depositAllocs = await tx.select().from(financeDepositAllocations)
+        .where(and(eq(financeDepositAllocations.paymentId, paymentId), eq(financeDepositAllocations.tenantId, tenant.tenantId)))
+        .for('update')
+      for (const alloc of depositAllocs) {
+        const allocEntry = await findEntryBySource(tx, tenant.tenantId, 'deposit_allocation', alloc.id)
+        if (allocEntry) {
+          await reverseJournalEntry(tx, tenant.tenantId, authUser.id, {
+            originalEntryId: allocEntry.id,
+            sourceType: 'deposit_allocation_void',
+            sourceId: alloc.id,
+            sourceNumber: updated.paymentNumber,
+            entryDate: todayYmd(),
+          })
+        }
+        await tx.delete(financeDepositAllocations).where(eq(financeDepositAllocations.id, alloc.id))
+        const remainingAllocs = await tx.select({ amount: financeDepositAllocations.amount }).from(financeDepositAllocations)
+          .where(and(eq(financeDepositAllocations.depositId, alloc.depositId), eq(financeDepositAllocations.tenantId, tenant.tenantId)))
+        const [depRow] = await tx.select({ id: financeDeposits.id, amount: financeDeposits.amount }).from(financeDeposits)
+          .where(and(eq(financeDeposits.id, alloc.depositId), eq(financeDeposits.tenantId, tenant.tenantId)))
+          .for('update')
+        if (depRow) {
+          const allocatedNow = remainingAllocs.reduce((a, x) => a + toCents(String(x.amount)), 0n)
+          await tx.update(financeDeposits).set({
+            allocatedAmount: fromCents(allocatedNow),
+            isAllocated: allocatedNow >= toCents(String(depRow.amount)),
+            updatedAt: new Date(),
+          }).where(eq(financeDeposits.id, depRow.id))
+        }
+      }
       const originalEntry = await findEntryBySource(tx, tenant.tenantId, 'invoice_payment', paymentId)
       if (originalEntry) {
         await reverseJournalEntry(tx, tenant.tenantId, authUser.id, {
@@ -1376,6 +1412,27 @@ invoicesRouter.post('/:id/status', validate(updateInvoiceStatusSchema, 'json'), 
       if (!(allowedTransitions[locked.status] || []).includes(status)) {
         throw new HttpError(400, `Transisi tidak valid: ${locked.status} → ${status}`)
       }
+      // Guard DP: total down payment yang sudah terbit (counted statuses) +
+      // yang ini tidak boleh melebihi nilai quotation sumbernya.
+      if (status === 'sent' && locked.invoice_type === 'down_payment' && locked.quotation_id) {
+        const qRows = await tx.execute(sql`
+          select grand_total from quotations
+          where id = ${locked.quotation_id} and tenant_id = ${tenant.tenantId} limit 1
+        `)
+        const qGrand = (qRows as unknown as Array<Record<string, unknown>>)[0]?.grand_total
+        if (qGrand != null) {
+          const otherRows = await tx.execute(sql`
+            select coalesce(sum(grand_total), 0) as total from invoices
+            where quotation_id = ${locked.quotation_id} and tenant_id = ${tenant.tenantId}
+              and invoice_type = 'down_payment' and id <> ${id} and deleted_at is null
+              and status in ('sent', 'partially_paid', 'paid', 'overdue')
+          `)
+          const otherDp = toCents(String((otherRows as unknown as Array<Record<string, unknown>>)[0]?.total ?? '0.00'))
+          if (otherDp + toCents(locked.grand_total) > toCents(String(qGrand))) {
+            throw new HttpError(400, 'Total down payment melebihi nilai quotation')
+          }
+        }
+      }
       if (status === 'cancelled' && toCents(locked.amount_paid) > 0n) {
         throw new HttpError(400, 'Invoice dengan pembayaran tercatat tidak dapat dibatalkan; void pembayaran terlebih dahulu')
       }
@@ -1404,7 +1461,7 @@ invoicesRouter.post('/:id/status', validate(updateInvoiceStatusSchema, 'json'), 
             .where(eq(invoiceItems.invoiceId, id))
           for (const it of itemRows) {
             const cents = toCents(it.taxAmount)
-            if (cents <= 0n) continue
+            if (cents === 0n) continue
             const key = `${it.taxCodeId ?? ''}|${it.taxCodeSnapshot ?? ''}|${it.taxRateSnapshot ?? ''}|${it.cashBasis ? 'cash' : 'accrual'}`
             const prev = taxGroups.get(key)
             taxGroups.set(key, { taxCodeId: it.taxCodeId ?? null, cents: (prev?.cents ?? 0n) + cents, cashBasis: Boolean(it.cashBasis) })
@@ -1418,8 +1475,13 @@ invoicesRouter.post('/:id/status', validate(updateInvoiceStatusSchema, 'json'), 
             deferredTaxAccountId = (dRows as unknown as Array<Record<string, unknown>>)[0]?.id as string | undefined ?? null
             if (!deferredTaxAccountId) throw new JournalPostingError(400, 'Akun PPN Ditangguhkan (2112) tidak ditemukan/aktif')
           }
-          if (taxGroups.size === 0 && toCents(locked.tax_amount) > 0n) {
-            taxGroups.set('legacy', { taxCodeId: null, cents: toCents(locked.tax_amount), cashBasis: false })
+          // Penyesuaian legacy: total pajak header harus sama dengan jumlah
+          // pajak per baris (termasuk baris negatif pengurang DP). Invoice
+          // lama tanpa pajak per baris menghasilkan adjustment = pajak header.
+          const lineTaxTotal = [...taxGroups.values()].reduce((a, g) => a + g.cents, 0n)
+          const headerTaxCents = toCents(locked.tax_amount)
+          if (headerTaxCents !== lineTaxTotal) {
+            taxGroups.set('legacy-adjustment', { taxCodeId: null, cents: headerTaxCents - lineTaxTotal, cashBasis: false })
           }
 
           const lines: Parameters<typeof postJournalEntry>[3]['lines'] = [
@@ -1434,6 +1496,14 @@ invoicesRouter.post('/:id/status', validate(updateInvoiceStatusSchema, 'json'), 
                 lines.push({ accountId: deferredTaxAccountId as string, creditCents: g.cents, taxCodeId: g.taxCodeId, description: `PPN skema kas ditangguhkan ${locked.invoice_number}` })
               } else {
                 lines.push({ accountType: 'tax_payable', creditCents: g.cents, taxCodeId: g.taxCodeId, description: `PPN ${locked.invoice_number}` })
+              }
+            } else if (g.cents < 0n) {
+              // Baris pengurang down payment: balikkan porsi PPN yang sudah
+              // tercatat pada invoice DP agar tidak terhitung dua kali.
+              if (g.cashBasis) {
+                lines.push({ accountId: deferredTaxAccountId as string, debitCents: -g.cents, description: `Pengurang PPN down payment ${locked.invoice_number}` })
+              } else {
+                lines.push({ accountType: 'tax_payable', debitCents: -g.cents, taxCodeId: g.taxCodeId, description: `Pengurang PPN down payment ${locked.invoice_number}` })
               }
             }
           }

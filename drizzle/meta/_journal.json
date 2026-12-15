@@ -533,6 +533,13 @@
       "when": 1797292800000,
       "tag": "0075_fx_payments",
       "breakpoints": true
+    },
+    {
+      "idx": 76,
+      "version": "7",
+      "when": 1797337752758,
+      "tag": "0076_down_payment_deposits",
+      "breakpoints": true
     }
   ]
 }

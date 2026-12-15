@@ -11,6 +11,10 @@ export const invoices = pgTable('invoices', {
   clientId: uuid('client_id').references(() => clients.id, { onDelete: 'restrict' }).notNull(),
   createdBy: uuid('created_by').references(() => users.id, { onDelete: 'restrict' }).notNull(),
   partnerContractId: uuid('partner_contract_id').references(() => partnerContracts.id, { onDelete: 'set null' }),
+  // Sumber quotation/SO untuk invoice hasil konversi (down payment & final).
+  // Tanpa FK (menghindari siklus schema quotations↔invoices); kepemilikan
+  // tenant divalidasi di handler konversi.
+  quotationId: uuid('quotation_id'),
   issueDate: date('issue_date').notNull(),
   dueDate: date('due_date').notNull(),
   status: varchar('status', { length: 50 }).default('draft').notNull(),

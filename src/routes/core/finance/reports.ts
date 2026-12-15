@@ -796,7 +796,7 @@ reportsRouter.get('/aged-receivables', async (c) => {
              (i.grand_total - i.credited_amount) as target,
              coalesce((select sum(amount + discount_amount) from payments_received p where p.invoice_id = i.id and p.voided_at is null), 0) as paid_eff
       from invoices i
-      where i.tenant_id = ${tenant.tenantId} and i.invoice_type = 'invoice'
+      where i.tenant_id = ${tenant.tenantId} and i.invoice_type in ('invoice', 'down_payment')
         and i.status in ('sent', 'partially_paid', 'overdue', 'paid')
         and i.deleted_at is null
     ),
@@ -992,7 +992,7 @@ reportsRouter.get('/tax-return/export', async (c) => {
            (i.subtotal - i.discount_amount) as dpp, i.tax_amount as ppn
     from invoices i
     left join clients cl on cl.id = i.client_id
-    where i.tenant_id = ${tenant.tenantId} and i.invoice_type = 'invoice'
+    where i.tenant_id = ${tenant.tenantId} and i.invoice_type in ('invoice', 'down_payment')
       and i.status not in ('draft', 'cancelled')
       and i.issue_date >= ${bounds.start} and i.issue_date < ${bounds.endExclusive}
     order by i.issue_date, i.invoice_number
@@ -1102,7 +1102,7 @@ reportsRouter.get('/follow-up', async (c) => {
            (i.grand_total - i.credited_amount - coalesce((select sum(amount + discount_amount) from payments_received p where p.invoice_id = i.id and p.voided_at is null), 0)) as remaining
     from invoices i
     left join clients cl on cl.id = i.client_id
-    where i.tenant_id = ${tenant.tenantId} and i.invoice_type = 'invoice'
+    where i.tenant_id = ${tenant.tenantId} and i.invoice_type in ('invoice', 'down_payment')
       and i.status in ('sent', 'partially_paid', 'overdue')
       and i.due_date < ${asOf}
       and i.deleted_at is null
@@ -1239,7 +1239,7 @@ reportsRouter.get('/executive-summary', async (c) => {
       coalesce(sum(i.grand_total - i.credited_amount - coalesce((select sum(amount + discount_amount) from payments_received p where p.invoice_id = i.id and p.voided_at is null), 0)) filter (where i.status in ('sent','partially_paid','overdue')), 0) as open_amount,
       coalesce(sum(i.grand_total - i.credited_amount - coalesce((select sum(amount + discount_amount) from payments_received p where p.invoice_id = i.id and p.voided_at is null), 0)) filter (where i.status in ('sent','partially_paid','overdue') and i.due_date < ${asOf}), 0) as overdue_amount
     from invoices i
-    where i.tenant_id = ${tenant.tenantId} and i.invoice_type = 'invoice' and i.deleted_at is null
+    where i.tenant_id = ${tenant.tenantId} and i.invoice_type in ('invoice', 'down_payment') and i.deleted_at is null
   `)
   const apRows = await db.execute(sql`
     select
@@ -1294,7 +1294,7 @@ reportsRouter.get('/invoice-analysis', async (c) => {
            coalesce(sum(i.grand_total), 0) as grand_total,
            coalesce(sum(i.amount_paid), 0) as amount_paid
     from invoices i
-    where i.tenant_id = ${tenant.tenantId} and i.invoice_type = 'invoice' and i.deleted_at is null
+    where i.tenant_id = ${tenant.tenantId} and i.invoice_type in ('invoice', 'down_payment') and i.deleted_at is null
       ${from ? sql`and i.issue_date >= ${from}` : sql``}
       ${to ? sql`and i.issue_date <= ${to}` : sql``}
     group by grp
@@ -1327,7 +1327,7 @@ reportsRouter.get('/product-margins', async (c) => {
              sum(it.amount) as revenue, 0 as cost
       from invoice_items it
       join invoices i on i.id = it.invoice_id
-      where i.tenant_id = ${tenant.tenantId} and i.invoice_type = 'invoice' and i.status not in ('draft', 'cancelled')
+      where i.tenant_id = ${tenant.tenantId} and i.invoice_type in ('invoice', 'down_payment') and i.status not in ('draft', 'cancelled')
         ${from ? sql`and i.issue_date >= ${from}` : sql``}
         ${to ? sql`and i.issue_date <= ${to}` : sql``}
       group by coalesce(it.catalog_item_id, '00000000-0000-0000-0000-000000000000'::uuid), it.item_name

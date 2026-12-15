@@ -1,6 +1,7 @@
 import { pgTable, uuid, varchar, text, boolean, integer, decimal, date, timestamp } from 'drizzle-orm/pg-core'
 import { tenants } from './tenants'
 import { clients } from './clients'
+import { users } from './users'
 
 // ======================================================================
 // Tabel pelengkap window Finance (19 Nov 2026) — satu entitas per
@@ -20,17 +21,35 @@ export const financeScenarios = pgTable('finance_scenarios', {
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 })
 
-/** Deposit & Advance — uang muka pelanggan. */
+/** Deposit & Advance — uang muka pelanggan (titipan, jurnal Cr 2106). */
 export const financeDeposits = pgTable('finance_deposits', {
   id: uuid('id').defaultRandom().primaryKey(),
   tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
   clientId: uuid('client_id').references(() => clients.id, { onDelete: 'set null' }),
   depositDate: date('deposit_date').notNull(),
   amount: decimal('amount', { precision: 15, scale: 2 }).notNull(),
+  // Total sudah dialokasikan ke invoice (ledger finance_deposit_allocations).
+  allocatedAmount: decimal('allocated_amount', { precision: 15, scale: 2 }).default('0.00').notNull(),
   isAllocated: boolean('is_allocated').default(false).notNull(),
   notes: text('notes'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
+})
+
+/**
+ * Alokasi deposit → invoice. Setiap alokasi membuat satu baris
+ * payments_received (paymentMethod 'deposit') + jurnal Dr 2106 / Cr piutang.
+ * ID invoice/payment plain uuid (integritas + tenant dicek di handler).
+ */
+export const financeDepositAllocations = pgTable('finance_deposit_allocations', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  tenantId: uuid('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  depositId: uuid('deposit_id').notNull(),
+  invoiceId: uuid('invoice_id').notNull(),
+  paymentId: uuid('payment_id'),
+  amount: decimal('amount', { precision: 15, scale: 2 }).notNull(),
+  createdBy: uuid('created_by').references(() => users.id, { onDelete: 'restrict' }).notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
 })
 
 /** Tax Setup — kode pajak tenant (PPN/PPh dsb). */
@@ -98,6 +117,8 @@ export const financeRisks = pgTable('finance_risks', {
 
 export type FinanceScenario = typeof financeScenarios.$inferSelect
 export type FinanceDeposit = typeof financeDeposits.$inferSelect
+export type FinanceDepositAllocation = typeof financeDepositAllocations.$inferSelect
+export type NewFinanceDepositAllocation = typeof financeDepositAllocations.$inferInsert
 export type FinanceTaxCode = typeof financeTaxCodes.$inferSelect
 export type FinancePayrollComponent = typeof financePayrollComponents.$inferSelect
 export type FinanceCompensation = typeof financeCompensations.$inferSelect

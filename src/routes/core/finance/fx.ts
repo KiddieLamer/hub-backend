@@ -76,7 +76,7 @@ fxRouter.get('/unrealized', async (c) => {
     select i.id, i.invoice_number, i.currency, i.exchange_rate,
            (i.grand_total - i.credited_amount - coalesce((select sum(amount + discount_amount) from payments_received p where p.invoice_id = i.id and p.voided_at is null), 0)) as remaining_base
     from invoices i
-    where i.tenant_id = ${tenant.tenantId} and i.invoice_type = 'invoice'
+    where i.tenant_id = ${tenant.tenantId} and i.invoice_type in ('invoice', 'down_payment')
       and i.currency <> ${baseCurrency}
       and i.status in ('sent', 'partially_paid', 'overdue')
       and i.deleted_at is null

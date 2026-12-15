@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { eq, and, or, ilike, count, isNull, inArray, sql, type SQL } from 'drizzle-orm'
 import { db } from '../../../db'
 import { quotations, quotationItems, invoices, invoiceItems, projects, tenants, clients, catalogItems, financeTaxCodes, tenantMembers, stockPickings, stockPickingMoves } from '../../../db/schema'
-import { toCents, fromCents, lineAmountCents, taxCents, quantizeMoney, sumCents, derivedRatePercent } from '../../../lib/money'
+import { toCents, fromCents, lineAmountCents, taxCents, quantizeMoney, sumCents, derivedRatePercent, divRoundHalfUp } from '../../../lib/money'
 import { nextDocumentNumber } from '../../../lib/document-sequences'
 import { recordAudit, recordAuditTx } from '../../../lib/audit'
 import { mailerConfigured, sendMail } from '../../../lib/mailer'
@@ -118,9 +118,22 @@ async function quotationWithItems(id: string) {
     for (const r of catRows) trackedByItem.set(r.id, r.isTrackInventory)
   }
 
+  const linkedInvoices = await db.select({
+    id: invoices.id, invoiceNumber: invoices.invoiceNumber, invoiceType: invoices.invoiceType,
+    status: invoices.status, grandTotal: invoices.grandTotal, amountPaid: invoices.amountPaid,
+  }).from(invoices).where(and(
+    eq(invoices.quotationId, id), eq(invoices.tenantId, quotation.tenantId), isNull(invoices.deletedAt),
+  )).orderBy(invoices.createdAt)
+  const downPayments = linkedInvoices.filter((x) => x.invoiceType === 'down_payment')
+
   return {
     ...quotation,
     invoiceStatus: invoiceStatusOf(quotation),
+    linkedInvoices,
+    downPayments,
+    downPaymentTotal: fromCents(downPayments
+      .filter((x) => !['draft', 'cancelled'].includes(x.status))
+      .reduce((a, x) => a + toCents(x.grandTotal), 0n)),
     deliveryCount,
     items: items.map((item) => ({
       ...item,
@@ -793,13 +806,21 @@ quotationRouter.post('/:id/send-email', async (c) => {
   return c.json({ ok: true, to, subject, messageId, status: updated.status })
 })
 
-async function runConversion(tenantId: string, userId: string, id: string) {
+export type ConvertInvoiceMode =
+  | { kind: 'regular' }
+  | { kind: 'down_payment_percent'; percent: number }
+  | { kind: 'down_payment_fixed'; amount: string }
+
+/** Status invoice yang sudah "menagih" (DP dihitung mengurangi sisa final). */
+const DP_COUNTED_STATUSES = ['sent', 'partially_paid', 'paid', 'overdue']
+
+async function runConversion(tenantId: string, userId: string, id: string, mode: ConvertInvoiceMode = { kind: 'regular' }) {
   const pad = (n: number) => String(n).padStart(2, '0')
   const ymd = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 
   return db.transaction(async (tx) => {
     const lockedRows = await tx.execute(sql`
-      select id, client_id, status, subtotal, discount_amount, tax_amount, grand_total, notes, converted_invoice_id, payment_term
+      select id, client_id, status, subtotal, discount_amount, tax_amount, grand_total, notes, converted_invoice_id, payment_term, quotation_number
       from quotations
       where id = ${id} and tenant_id = ${tenantId}
       for update
@@ -807,7 +828,7 @@ async function runConversion(tenantId: string, userId: string, id: string) {
     const q = (lockedRows as unknown as Array<Record<string, unknown>>)[0] as {
       id: string; client_id: string; status: string; subtotal: string;
       discount_amount: string; tax_amount: string; grand_total: string;
-      notes: string | null; converted_invoice_id: string | null; payment_term: string | null
+      notes: string | null; converted_invoice_id: string | null; payment_term: string | null; quotation_number: string
     } | undefined
     if (!q) throw new HttpError(404, 'Quotation not found')
     if (q.converted_invoice_id) throw new HttpError(409, 'Quotation already converted to invoice')
@@ -821,6 +842,82 @@ async function runConversion(tenantId: string, userId: string, id: string) {
     })
     if (!clientRow) throw new HttpError(400, 'Client not found in this tenant')
 
+    const grandCentsQ = toCents(q.grand_total)
+    const taxCentsQ = toCents(q.tax_amount)
+    const now = new Date()
+
+    // ── Down payment: invoice uang muka terpisah, boleh kumulatif ──
+    if (mode.kind !== 'regular') {
+      const itemsQ = await tx.select().from(quotationItems).where(eq(quotationItems.quotationId, q.id))
+      if (itemsQ.length === 0) throw new HttpError(400, 'Quotation has no items')
+
+      const dpRows = await tx.select({ grandTotal: invoices.grandTotal, status: invoices.status })
+        .from(invoices)
+        .where(and(eq(invoices.quotationId, q.id), eq(invoices.tenantId, tenantId),
+          eq(invoices.invoiceType, 'down_payment'), isNull(invoices.deletedAt)))
+      const alreadyDp = dpRows
+        .filter((r) => DP_COUNTED_STATUSES.includes(r.status))
+        .reduce((a, r) => a + toCents(r.grandTotal), 0n)
+      const remaining = grandCentsQ - alreadyDp
+      if (remaining <= 0n) throw new HttpError(400, 'Down payment sudah mencapai total quotation')
+
+      let dpInclusive: bigint
+      let dpLabel: string
+      if (mode.kind === 'down_payment_percent') {
+        if (!(mode.percent > 0) || mode.percent > 100) throw new HttpError(400, 'Persentase down payment harus 1–100')
+        dpInclusive = divRoundHalfUp(grandCentsQ * toCents(String(mode.percent)), 10000n)
+        dpLabel = `Down Payment ${mode.percent}% — ${q.quotation_number}`
+      } else {
+        dpInclusive = toCents(mode.amount)
+        dpLabel = `Down Payment — ${q.quotation_number}`
+      }
+      if (dpInclusive <= 0n) throw new HttpError(400, 'Nominal down payment harus lebih besar dari 0')
+      if (dpInclusive > remaining) {
+        throw new HttpError(400, `Down payment melebihi sisa yang dapat diinvoice (${fromCents(remaining)})`)
+      }
+      // Porsi pajak di dalam nominal inklusif mengikuti tarif efektif quotation.
+      const dpTax = grandCentsQ > 0n ? divRoundHalfUp(dpInclusive * taxCentsQ, grandCentsQ) : 0n
+      const dpDpp = dpInclusive - dpTax
+      const dpNumber = await nextDocumentNumber(tx, tenantId, 'down_payment', now)
+      const [dpInv] = await tx.insert(invoices).values({
+        tenantId,
+        invoiceNumber: dpNumber,
+        clientId: q.client_id,
+        createdBy: userId,
+        quotationId: q.id,
+        issueDate: ymd(now),
+        dueDate: ymd(now),
+        status: 'draft',
+        invoiceType: 'down_payment',
+        subtotal: fromCents(dpDpp),
+        taxRate: derivedRatePercent(dpTax, dpDpp),
+        taxAmount: fromCents(dpTax),
+        discountAmount: '0.00',
+        grandTotal: fromCents(dpInclusive),
+        notes: q.notes,
+      }).returning()
+      await tx.insert(invoiceItems).values({
+        invoiceId: dpInv.id,
+        itemName: dpLabel,
+        quantity: '1.00',
+        unitPrice: fromCents(dpDpp),
+        amount: fromCents(dpDpp),
+        taxRateSnapshot: derivedRatePercent(dpTax, dpDpp),
+        taxAmount: fromCents(dpTax),
+      })
+      await insertDocumentMessage(tx, {
+        tenantId,
+        recordType: 'quotation',
+        recordId: q.id,
+        authorId: userId,
+        kind: 'system',
+        body: `Down payment invoice ${dpNumber} created (${fromCents(dpInclusive)})`,
+        tracking: { field: 'Down Payment', old: fromCents(alreadyDp), new: fromCents(alreadyDp + dpInclusive) },
+      })
+      return dpInv
+    }
+
+    // ── Invoice final: penuh, dikurangi DP yang sudah terposting ──
     const items = await tx.select().from(quotationItems).where(eq(quotationItems.quotationId, q.id))
     if (items.length === 0) throw new HttpError(400, 'Quotation has no items')
 
@@ -844,14 +941,26 @@ async function runConversion(tenantId: string, userId: string, id: string) {
       for (const r of rows) ownedTax.add(r.id)
     }
 
+    const dpRows = await tx.select({ grandTotal: invoices.grandTotal, taxAmount: invoices.taxAmount, subtotal: invoices.subtotal, status: invoices.status })
+      .from(invoices)
+      .where(and(eq(invoices.quotationId, q.id), eq(invoices.tenantId, tenantId),
+        eq(invoices.invoiceType, 'down_payment'), isNull(invoices.deletedAt)))
+    const countedDps = dpRows.filter((r) => DP_COUNTED_STATUSES.includes(r.status))
+    const dpGrand = countedDps.reduce((a, r) => a + toCents(r.grandTotal), 0n)
+    const dpTax = countedDps.reduce((a, r) => a + toCents(r.taxAmount), 0n)
+    const dpDpp = countedDps.reduce((a, r) => a + toCents(r.subtotal), 0n)
+
     const lineCents = items.map((item) => lineAmountCents(item.quantity, item.unitPrice))
     const subtotalCents = sumCents(lineCents)
     const discountCents = toCents(q.discount_amount)
     const hasLineTax = items.some((i) => i.taxCodeId || toCents(i.taxAmount) > 0n)
     const taxCentsValue = hasLineTax ? sumCents(items.map((i) => toCents(i.taxAmount))) : toCents(q.tax_amount)
-    const grandCents = subtotalCents - discountCents + taxCentsValue
+    const fullGrand = subtotalCents - discountCents + taxCentsValue
+    if (dpGrand > fullGrand) throw new HttpError(400, 'Total down payment melebihi nilai quotation; invoice final tidak dapat dibuat')
+    const netSubtotal = subtotalCents - dpDpp
+    const netTax = taxCentsValue - dpTax
+    const netGrand = fullGrand - dpGrand
 
-    const now = new Date()
     const dueDate = (() => {
       switch (q.payment_term) {
         case 'immediate': return ymd(now)
@@ -871,20 +980,21 @@ async function runConversion(tenantId: string, userId: string, id: string) {
         invoiceNumber,
         clientId: q.client_id,
         createdBy: userId,
+        quotationId: q.id,
         issueDate: ymd(now),
         dueDate,
         status: 'draft',
-        subtotal: fromCents(subtotalCents),
-        taxRate: derivedRatePercent(taxCentsValue, subtotalCents),
-        taxAmount: fromCents(taxCentsValue),
+        subtotal: fromCents(netSubtotal),
+        taxRate: derivedRatePercent(netTax, netSubtotal),
+        taxAmount: fromCents(netTax),
         discountAmount: fromCents(discountCents),
-        grandTotal: fromCents(grandCents),
+        grandTotal: fromCents(netGrand),
         notes: q.notes,
       })
       .returning()
 
-    await tx.insert(invoiceItems).values(
-      items.map((item, i) => ({
+    await tx.insert(invoiceItems).values([
+      ...items.map((item, i) => ({
         invoiceId: inv.id,
         catalogItemId: item.catalogItemId && ownedCatalog.has(item.catalogItemId) ? item.catalogItemId : null,
         itemName: item.itemName,
@@ -897,7 +1007,19 @@ async function runConversion(tenantId: string, userId: string, id: string) {
         taxRateSnapshot: item.taxRateSnapshot ?? null,
         taxAmount: item.taxAmount,
       })),
-    )
+      ...(dpGrand > 0n ? [{
+        invoiceId: inv.id,
+        itemName: 'Down payment already invoiced',
+        description: 'DOWN_PAYMENT_DEDUCTION',
+        quantity: '1.00',
+        unitPrice: fromCents(-dpDpp),
+        amount: fromCents(-dpDpp),
+        taxCodeId: null,
+        taxCodeSnapshot: null,
+        taxRateSnapshot: derivedRatePercent(dpTax, dpDpp),
+        taxAmount: fromCents(-dpTax),
+      }] : []),
+    ])
 
     const claimed = await tx
       .update(quotations)
@@ -914,7 +1036,7 @@ async function runConversion(tenantId: string, userId: string, id: string) {
     await insertDocumentMessage(tx, {
       tenantId,
       recordType: 'quotation',
-      recordId: id,
+      recordId: q.id,
       authorId: userId,
       kind: 'system',
       body: `Invoice ${invoiceNumber} created`,
@@ -956,18 +1078,37 @@ quotationRouter.post('/convert-batch', validate(convertBatchSchema, 'json'), asy
   return c.json({ results }, 201)
 })
 
-quotationRouter.post('/:id/convert-to-invoice', async (c) => {
+const convertInvoiceSchema = z.object({
+  kind: z.enum(['regular', 'down_payment_percent', 'down_payment_fixed']).default('regular'),
+  percent: z.number().positive().max(100).optional(),
+  amount: z.union([z.number().positive(), z.string().min(1)]).optional(),
+}).superRefine((val, ctx) => {
+  if (val.kind === 'down_payment_percent' && val.percent == null) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['percent'], message: 'percent wajib diisi untuk down payment persen' })
+  }
+  if (val.kind === 'down_payment_fixed' && val.amount == null) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['amount'], message: 'amount wajib diisi untuk down payment nominal' })
+  }
+})
+
+quotationRouter.post('/:id/convert-to-invoice', validate(convertInvoiceSchema, 'json'), async (c) => {
   const tenant = c.get('tenant')
   const user = c.get('user')
   const { id } = c.req.param()
+  const body = getValidated<typeof convertInvoiceSchema>(c, 'json')!
+  const mode: ConvertInvoiceMode = body.kind === 'down_payment_percent'
+    ? { kind: 'down_payment_percent', percent: Number(body.percent) }
+    : body.kind === 'down_payment_fixed'
+      ? { kind: 'down_payment_fixed', amount: String(body.amount) }
+      : { kind: 'regular' }
 
   try {
-    const invoice = await runConversion(tenant.tenantId, user.id, id)
+    const invoice = await runConversion(tenant.tenantId, user.id, id, mode)
     await recordAudit(c, tenant.tenantId, {
-      action: 'quotation.convert_to_invoice',
+      action: mode.kind === 'regular' ? 'quotation.convert_to_invoice' : 'quotation.down_payment',
       module: 'crm',
       recordId: id,
-      newValues: { invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber },
+      newValues: { invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber, invoiceType: invoice.invoiceType, grandTotal: invoice.grandTotal },
     })
     return c.json({ invoice }, 201)
   } catch (err) {
